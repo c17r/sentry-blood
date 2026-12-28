@@ -1,0 +1,81 @@
+/// Sentry's rate-limit protocol for the one data category this SDK sends, `error`.
+/// <https://develop.sentry.dev/sdk/foundations/transport/rate-limiting/>
+namespace sentry
+
+priv const DEFAULT_LIMIT_SECS: u64 = 60
+priv const NS_PER_SEC: u64 = 1_000_000_000
+
+/// When events may be sent again, on the monotonic clock.
+@derive(Copy, Eq, Show)
+pub struct RateLimit {
+    priv until_ns: u64 = 0,
+    /// Report-only envelopes are exempt from error-specific quotas.
+    priv all_until_ns: u64 = 0,
+}
+
+/// Whether `error` events must be held back at `now_ns`.
+pub fn RateLimit.is_active(r: RateLimit, now_ns: u64) -> bool { now_ns < r.until_ns }
+
+/// Whether the limit also applies to client reports at `now_ns`.
+pub fn RateLimit.blocks_reports(r: RateLimit, now_ns: u64) -> bool { now_ns < r.all_until_ns }
+
+priv fn RateLimit.extend(mut r: RateLimit, now_ns: u64, secs: u64, all: bool) {
+    // An overlapping shorter limit never cuts a longer one.
+    let until = now_ns.saturating_add(secs.saturating_mul(NS_PER_SEC))
+    r.until_ns = std.num.max(r.until_ns, until)
+    if all { r.all_until_ns = std.num.max(r.all_until_ns, until) }
+}
+
+/// Reads a delay, rounding a fraction up. `.None` when it isn't a number.
+priv fn parse_delay(text: str) -> Option<u64> {
+    let dot: u64 = text.find(".") ?? text.len()
+    let whole: Option<u64> = (try std.num.parse_u64(text[0..dot])).ok()
+    let .Some(secs) = whole else { return .None }
+    if dot == text.len() { return .Some(secs) }
+    let fraction = text[dot + 1..]
+    if fraction.is_empty() { return .None }
+    let nonzero = false
+    for i in 0..fraction.len() {
+        let digit = fraction.byte(i)
+        if digit < '0' || digit > '9' { return .None }
+        if digit != '0' { nonzero = true }
+    }
+    .Some(if nonzero { secs.saturating_add(1) } else { secs })
+}
+
+/// Learns from one response. `X-Sentry-Rate-Limits` counts on any status; `Retry-After`, or 60
+/// seconds without it, only on a 429.
+pub fn RateLimit.observe(
+    mut r: RateLimit,
+    now_ns: u64,
+    status: u16,
+    limits: Option<str>,
+    retry_after: Option<u64>,
+) {
+    let valid_quota = false
+    if limits is .Some(header) && !header.trim().is_empty() {
+        for item in header.split(",") {
+            // retry_after:categories:scope:reason:namespaces
+            let parts: Vec<str> = item.trim().split(":")
+            let .Some(secs) = parse_delay(parts[0].trim()) else { continue }
+            valid_quota = true
+            let categories: str = if parts.len() > 1 { parts[1].trim() } else { "" }
+            // No categories means all of them. Unknown ones must not be treated as a match.
+            if categories.is_empty() || categories.split(";").any({ category => category.trim() == "error" }) {
+                r.extend(now_ns, secs, categories.is_empty())
+            }
+        }
+    }
+    if !valid_quota && status == 429 {
+        r.extend(now_ns, retry_after ?? DEFAULT_LIMIT_SECS, true)
+    }
+}
+
+
+/// Retry-After can be a delay or an absolute HTTP date. Round positive fractions up.
+priv fn retry_delay(raw: str, now: std.time.Timestamp) -> Option<u64> {
+    if http.parse_retry_after_secs(raw) is .Some(secs) { return .Some(secs) }
+    let .Some(date) = http.parse_date_at(raw.trim(), now) else { return .None }
+    let ns = std.num.max(date.ns.saturating_sub(now.ns), 0).to_u64()
+    .Some((ns + NS_PER_SEC - 1) / NS_PER_SEC)
+}

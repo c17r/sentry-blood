@@ -1,0 +1,13 @@
+/// `sentry`: error reporting to Sentry for Blood applications.
+///
+/// The SDK itself uses the clock, randomness and the environment. The other capabilities are
+/// passed on to `http`, whose client carries events to Sentry.
+Package {
+    name: "sentry"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

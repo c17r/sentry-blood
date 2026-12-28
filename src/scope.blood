@@ -1,0 +1,112 @@
+/// Data attached to every event captured while a scope is active.
+namespace sentry
+
+/// Opaque identity of the HTTP request whose scope a job inherited.
+@derive(Copy, Eq, Show)
+pub struct RequestOrigin {
+    priv job: u64,
+    priv id: u64,
+}
+
+/// Tags, user, breadcrumbs and other data shared by the events of one operation.
+@derive(Eq, Show)
+pub struct Scope {
+    pub level: Option<Level> = .None,
+    pub transaction: str = "",
+    pub tags: Vec<Tag> = [],
+    pub extra: Vec<Entry> = [],
+    pub contexts: Vec<Entry> = [],
+    pub breadcrumbs: Vec<Breadcrumb> = [],
+    pub user: Option<User> = .None,
+    pub request: Option<Request> = .None,
+    /// Set by HttpApp and copied with the scope. Never serialized into an event.
+    pub request_origin: Option<RequestOrigin> = .None,
+    pub fingerprint: Vec<str> = [],
+    pub trace: Option<std.log.SpanContext> = .None,
+}
+
+/// One edit to the active scope, applied atomically by `Hub.update`.
+@derive(Eq, Show)
+pub enum Scope.Change {
+    /// Overrides the level of every event.
+    Level(Option<Level>),
+    Transaction(str),
+    Tag(Tag),
+    RemoveTag(str),
+    Extra(Entry),
+    RemoveExtra(str),
+    Context(Entry),
+    RemoveContext(str),
+    User(Option<User>),
+    Request(Option<Request>),
+    Fingerprint(Vec<str>),
+    Trace(Option<std.log.SpanContext>),
+    ClearBreadcrumbs,
+}
+
+/// Applies `change` to `s`.
+pub fn Scope.apply(mut s: Scope, move change: Scope.Change) {
+    match move change {
+        .Level(level) => { s.level = level }
+        .Transaction(name) => { s.transaction = name }
+        .Tag(t) => put_tag(mut s.tags, t.key, t.value),
+        .RemoveTag(key) => s.tags.retain { t => t.key != key },
+        .RemoveExtra(key) => s.extra.retain { x => x.key != key },
+        .RemoveContext(key) => s.contexts.retain { x => x.key != key },
+        .Extra(e) => {
+            let Entry { key, value } = move e
+            put_entry(mut s.extra, key, move value)
+        }
+        .Context(e) => {
+            let Entry { key, value } = move e
+            put_entry(mut s.contexts, key, move value)
+        }
+        .User(user) => { s.user = user }
+        .Request(request) => { s.request = request }
+        .Fingerprint(parts) => { s.fingerprint = parts }
+        .Trace(trace) => { s.trace = trace }
+        .ClearBreadcrumbs => s.breadcrumbs.clear(),
+    }
+}
+
+/// Appends `crumb`, dropping the oldest breadcrumbs beyond `max`.
+pub fn Scope.add_breadcrumb(mut s: Scope, move crumb: Breadcrumb, max: u64) {
+    if max == 0 { return }
+    while s.breadcrumbs.len() >= max {
+        let _ = s.breadcrumbs.try_remove(0)
+    }
+    s.breadcrumbs.push(move crumb)
+}
+
+/// Fills `e` from `s`. What the event already sets wins, except for `s.level`, which overrides.
+/// Scope breadcrumbs precede event breadcrumbs. Only the newest max_breadcrumbs survive.
+pub fn Scope.fill(s: Scope, mut e: Event, max_breadcrumbs: u64 = std.u64.MAX) {
+    if s.level is .Some(level) { e.level = .Some(level) }
+    if e.transaction.is_empty() { e.transaction = s.transaction.clone() }
+    for t in s.tags {
+        if !e.tags.any({ have => have.key == t.key }) { e.tags.push(t.clone()) }
+    }
+    for x in s.extra {
+        if !e.extra.any({ have => have.key == x.key }) { e.extra.push(x.clone()) }
+    }
+    for c in s.contexts {
+        if !e.contexts.any({ have => have.key == c.key }) { e.contexts.push(c.clone()) }
+    }
+    if !s.breadcrumbs.is_empty() || e.breadcrumbs.len() > max_breadcrumbs {
+        let start = s.breadcrumbs.len().saturating_sub(max_breadcrumbs.saturating_sub(e.breadcrumbs.len()))
+        let merged: Vec<Breadcrumb> = []
+        for i in start..s.breadcrumbs.len() { merged.push(s.breadcrumbs[i].clone()) }
+        let skip = e.breadcrumbs.len().saturating_sub(max_breadcrumbs)
+        let existing = std.mem.take(mut e.breadcrumbs)
+        let i: u64 = 0
+        for crumb in move existing {
+            if i >= skip { merged.push(move crumb) }
+            i += 1
+        }
+        e.breadcrumbs = merged
+    }
+    if e.user is .None { e.user = s.user.clone() }
+    if e.request is .None { e.request = s.request.clone() }
+    if e.fingerprint.is_empty() { e.fingerprint = s.fingerprint.clone() }
+    if e.trace is .None { e.trace = s.trace }
+}

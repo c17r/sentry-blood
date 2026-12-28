@@ -1,0 +1,208 @@
+/// DSN, payload, scope and rate-limit tests. None touch the host.
+namespace sentry
+
+priv fn dsn_error(text: str) -> Option<Dsn.Error> { (try Dsn.parse(text)).err() }
+
+test "a DSN yields its endpoint and credentials" {
+    let d = Dsn.parse("https://abc123@o1.ingest.sentry.io/42")?
+    assert d.envelope_url() == "https://o1.ingest.sentry.io/api/42/envelope/"
+    assert d.auth_header() == "Sentry sentry_version=7, sentry_client=sentry.blood/0.1.0, sentry_key=abc123"
+    assert d.to_str() == "https://abc123@o1.ingest.sentry.io/42"
+    assert !d.is_cleartext()
+}
+
+test "a self-hosted DSN keeps its port and path, and drops the secret key" {
+    let d = Dsn.parse(" http://pub:secret@sentry.local:9000/a/b/7/ ")?
+    assert d.envelope_url() == "http://sentry.local:9000/a/b/api/7/envelope/"
+    assert d.to_str() == "http://pub@sentry.local:9000/a/b/7"
+    assert d.is_cleartext()
+}
+
+test "bad DSNs say what is wrong" {
+    assert dsn_error("nonsense") == .Some(.Malformed)
+    assert dsn_error("ftp://k@h/1") == .Some(.UnsupportedScheme)
+    assert dsn_error("https://h/1") == .Some(.MissingPublicKey)
+    assert dsn_error("https://k,x=1@h/1") == .Some(.MissingPublicKey)
+    assert dsn_error("https://k@h/") == .Some(.InvalidProjectId)
+    assert dsn_error("https://k@h/abc") == .Some(.InvalidProjectId)
+    assert dsn_error("https://k@h/1?x=1") == .Some(.InvalidProjectId)
+}
+
+@derive(Copy, Show) struct TooBig { n: u64 }
+@derive(Copy, Show) enum Door.Error { Locked, Stuck { at: u64 } }
+
+test "an error's type comes from its derived Show" {
+    let a = Exception.from_error(TooBig { n: 3 })
+    assert a.ty.ends_with("TooBig") && a.value.contains("n: 3")
+    let b = Exception.from_error(Door.Error.Locked)
+    assert b.ty.ends_with("Error.Locked")
+    let c = Exception.from_error(Door.Error.Stuck { at: 9 })
+    assert c.ty.ends_with("Error.Stuck")
+    let d = Exception.from_error("Could not open the file")
+    assert d.ty == "Error" && d.value == "Could not open the file"
+}
+
+test "an event encodes as valid JSON" {
+    let e = Event.from_error(TooBig { n: 3 })
+    e.id = .Some(EventId { hi: 1, lo: 0xab })
+    e.timestamp = .Some(std.time.Timestamp { ns: 0 })
+    e.tags = [Tag { key: "quote\"", value: "line\nbreak" }]
+    e.extra = [
+        Entry { key: "nan", value: .Float(0.0 / 0.0) },
+        Entry { key: "half", value: .Float(0.5) },
+        Entry { key: "list", value: .List([.Int(-1), .Null, .Bool(true)]) },
+    ]
+    e.breadcrumbs = [Breadcrumb { message: "one" }, Breadcrumb { message: "two" }]
+    e.user = .Some(User { id: "7" })
+    let bytes = e.to_json()
+    let root = std.json.Cursor.new(bytes.view_of())
+    assert root.field("event_id")?.as_str()? == "000000000000000100000000000000ab"
+    assert root.field("timestamp")?.as_str()?.starts_with("1970-01-01T00:00:00")
+    assert root.field("level")?.as_str()? == "error"
+    let ex = root.field("exception")?.field("values")?.index(0)?
+    assert ex.field("value")?.as_str()?.contains("n: 3")
+    assert ex.field("mechanism")?.field("handled")?.as_bool()?
+    assert root.field("tags")?.field("quote\"")?.as_str()? == "line\nbreak"
+    assert root.field("extra")?.field("half")?.as_f64()? == 0.5
+    let _ = root.field("extra")?.field("nan")?.as_str()?
+    assert root.field("extra")?.field("list")?.index(0)?.as_i64()? == -1
+    assert root.field("breadcrumbs")?.field("values")?.index(1)?.field("message")?.as_str()? == "two"
+    assert root.field("user")?.field("id")?.as_str()? == "7"
+    assert root.field("sdk")?.field("name")?.as_str()? == SDK_NAME
+}
+
+test "a scope fills gaps, and the event's own data wins" {
+    let s = Scope {}
+    s.apply(.Tag(Tag { key: "a", value: "scope" }))
+    s.apply(.Tag(Tag { key: "b", value: "old" }))
+    s.apply(.Tag(Tag { key: "b", value: "new" }))
+    s.apply(.User(.Some(User { id: "1" })))
+    let e = Event.from_message("hi")
+    e.tags = [Tag { key: "a", value: "event" }]
+    s.fill(mut e)
+    assert e.tags == [Tag { key: "a", value: "event" }, Tag { key: "b", value: "new" }]
+    assert e.user == .Some(User { id: "1" }) && e.level == .Some(.Info)
+    s.apply(.Level(.Some(.Fatal)))
+    s.fill(mut e)
+    assert e.level == .Some(.Fatal)
+}
+
+test "breadcrumbs keep the newest" {
+    let s = Scope {}
+    for i in 0..5u64 { s.add_breadcrumb(Breadcrumb { message: "$i" }, 3) }
+    assert [c.message.clone() for c in s.breadcrumbs] == ["2", "3", "4"]
+    let none = Scope {}
+    none.add_breadcrumb(Breadcrumb {}, 0)
+    assert none.breadcrumbs.is_empty()
+}
+
+const SEC: u64 = 1_000_000_000
+
+test "rate limits follow Sentry's protocol" {
+    let by_category = RateLimit {}
+    by_category.observe(0, 200, .Some("60:transaction:key, 2700:default;error;security:organization"), .None)
+    assert by_category.is_active(2699 * SEC) && !by_category.is_active(2700 * SEC)
+
+    let other = RateLimit {}
+    other.observe(0, 429, .Some("60:transaction:key"), .Some(10))
+    assert !other.is_active(1)
+
+    let all = RateLimit {}
+    all.observe(0, 200, .Some("5::organization"), .None)
+    all.observe(0, 200, .Some("1::organization"), .None)
+    assert all.is_active(4 * SEC) && !all.is_active(5 * SEC)
+
+    let retry = RateLimit {}
+    retry.observe(0, 429, .None, .Some(7))
+    assert retry.is_active(6 * SEC) && !retry.is_active(7 * SEC)
+
+    let bare = RateLimit {}
+    bare.observe(0, 429, .None, .None)
+    assert bare.is_active(59 * SEC) && !bare.is_active(60 * SEC)
+
+    let fine = RateLimit {}
+    fine.observe(0, 500, .None, .Some(7))
+    assert !fine.is_active(1)
+}
+
+test "options are checked" {
+    assert (try options_check(Options { dsn: "nope" })) is .Err(.InvalidDsn { .. })
+    assert (try options_check(Options { sample_rate: 1.5 })) is .Err(.InvalidSampleRate)
+    assert (try options_check(Options { max_queue: 0 })) is .Err(.InvalidQueueCapacity)
+}
+
+test "options come from the environment" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from_in(.Exact, [("SENTRY_DSN", "https://k@h/1"), ("SENTRY_RELEASE", "")])?) } {
+        let o = Options.from_env()
+        assert o.dsn == "https://k@h/1" && o.release == "" && o.environment == "production"
+    }
+}
+
+test "fractional limits round up only for nonzero fractions and ignore malformed delays" {
+    let limit = RateLimit {}
+    limit.observe(0, 200, .Some("20.oops:error:key, 2.0:error:key, 1.5:error:key"), .None)
+    assert limit.is_active(2 * SEC - 1) && !limit.is_active(2 * SEC)
+    limit.observe(2 * SEC, 429, .Some(""), .Some(1))
+    assert limit.is_active(2 * SEC) && !limit.is_active(3 * SEC)
+}
+
+test "self-hosted IPv6 and private IP policy" {
+    let d = Dsn.parse("http://key@[::1]:9000/42")?
+    assert d.envelope_url() == "http://[::1]:9000/api/42/envelope/"
+    let c = Client.new(Options { dsn: d.to_str() })?
+    defer c.close()
+    assert c.fetch_config().allow_http && !c.fetch_config().allow_private_ips
+    assert c.fetch_config(true).allow_private_ips
+}
+
+test "malformed quotas fall back to Retry-After and overlapping error quotas only extend errors" {
+    let limit = RateLimit {}
+    limit.observe(0, 429, .Some("invalid:error:key"), .Some(2))
+    limit.observe(0, 200, .Some("5:error:key"), .None)
+    assert limit.blocks_reports(SEC) && !limit.blocks_reports(2 * SEC)
+    assert limit.is_active(3 * SEC) && !limit.is_active(5 * SEC)
+}
+
+test "options reject unusable timeouts, and a path prefix has one separator" {
+    assert (try options_check(Options { http_timeout: std.time.millis(0) })) is .Err(.InvalidHttpTimeout)
+    assert (try options_check(Options { shutdown_timeout: std.time.millis(-1) })) is .Err(.InvalidShutdownTimeout)
+    assert dsn_error("https://key@example.org:0/1") == .Some(.Malformed)
+    assert Dsn.parse("https://k@h//1")?.envelope_url() == "https://h/api/1/envelope/"
+    assert Dsn.parse("https://k@h/a//1/")?.envelope_url() == "https://h/a/api/1/envelope/"
+}
+
+test "typed trace wins and duplicate JSON fields use the last value" {
+    let e = Event.from_message("test")
+    e.trace = .Some(std.log.SpanContext {
+        trace_id: std.log.TraceId.from_u64s(1, 2).get()?,
+        span_id: std.log.SpanId.from_u64(3).get()?,
+        flags: 1,
+    })
+    e.contexts = [Entry { key: "trace", value: .Str("stale") }]
+    e.extra = [Entry { key: "k", value: .Str("stale") }, Entry { key: "k", value: .Uint(42) }]
+    e.tags = [Tag { key: "k", value: "stale" }, Tag { key: "k", value: "fresh" }]
+    let bytes = e.to_json()
+    assert !std.text.from_utf8_lossy(bytes.view_of()).contains("stale")
+    let event = std.json.Cursor.new(bytes.view_of())
+    assert event.field("contexts")?.field("trace")?.field("span_id")?.as_str()? == "0000000000000003"
+    assert event.field("extra")?.field("k")?.as_u64()? == 42
+    assert event.field("tags")?.field("k")?.as_str()? == "fresh"
+}
+
+test "merged breadcrumbs stay bounded, with the newest event breadcrumbs last" {
+    let s = Scope { breadcrumbs: [Breadcrumb { message: "first" }, Breadcrumb { message: "second" }] }
+    let e = Event { breadcrumbs: [Breadcrumb { message: "third" }] }
+    s.fill(mut e, 2)
+    assert [b.message.clone() for b in e.breadcrumbs] == ["second", "third"]
+    s.fill(mut e, 0)
+    assert e.breadcrumbs.is_empty()
+}
+
+test "quota categories allow spaces and Retry-After dates use wall time" {
+    let limit = RateLimit {}
+    limit.observe(0, 200, .Some("30 :default; error:org"), .None)
+    assert limit.is_active(29 * SEC)
+    let date = "Thu, 01 Jan 1970 00:02:00 GMT"
+    assert retry_delay(date, std.time.Timestamp { ns: 1 }) == .Some(120)
+    assert retry_delay(date, std.time.Timestamp { ns: 121_000_000_000 }) == .Some(0)
+}

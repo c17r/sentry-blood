@@ -1,0 +1,277 @@
+/// Events and the interfaces they carry: exceptions, breadcrumbs, users and requests.
+namespace sentry
+
+/// Name reported to Sentry in the `sdk` interface.
+pub const SDK_NAME: str = "sentry.blood"
+/// Version reported to Sentry in the `sdk` interface. Matches `package.blood`.
+pub const SDK_VERSION: str = "0.1.0"
+
+/// Severity, as Sentry names it.
+@derive(Copy, Eq, Ord, Show)
+pub enum Level { Debug, Info, Warning, Error, Fatal }
+
+/// The wire name.
+pub fn Level.as_str(level: Level) -> str {
+    match level { .Debug => "debug", .Info => "info", .Warning => "warning", .Error => "error", .Fatal => "fatal" }
+}
+
+/// Maps a `std.Log` level. Sentry has no `trace`, so `Trace` becomes `Debug`.
+pub fn Level.from_log(level: std.log.Level) -> Level {
+    match level { .Trace | .Debug => .Debug, .Info => .Info, .Warn => .Warning, .Error => .Error }
+}
+
+/// An event ID: 32 lowercase hex digits on the wire.
+@derive(Copy, Eq, Show)
+pub struct EventId { priv hi: u64, priv lo: u64 }
+
+/// The ID as 32 lowercase hex digits, the form Sentry's search accepts.
+pub fn EventId.to_hex(id: EventId) -> str {
+    let out: str = std.text.fmt_hex_u64(id.hi, 16)
+    out.push(std.text.fmt_hex_u64(id.lo, 16))
+    out
+}
+
+priv fn random_u64() -> u64 needs { std.sys.Random, std.sys.Clock } {
+    try {
+        let raw = std.sys.Random.bytes(8)?
+        std.bytes.load_u64_be(raw, 0)
+    } catch {
+        // An event with a weaker ID is better than a lost event.
+        std.os.Errno { .. } => std.rand.splitmix_mix(std.sys.Clock.now() ^ std.rand.splitmix_mix(std.sync.next_unique_id())),
+    }
+}
+
+/// Mints a version 4 UUID.
+priv fn random_event_id() -> EventId needs { std.sys.Random, std.sys.Clock } {
+    let hi: u64 = (random_u64() & 0xffff_ffff_ffff_0fff) | 0x4000
+    let lo: u64 = (random_u64() & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000
+    EventId { hi, lo }
+}
+
+/// One error. Sentry titles an issue with `ty` and `value`.
+@derive(Eq, Show)
+pub struct Exception {
+    /// The error's type, such as `sql.Error.Busy`.
+    pub ty: str,
+    /// The message.
+    pub value: str = "",
+    /// Where the type is defined.
+    pub module: str = "",
+    /// Whether the program recovered from it.
+    pub handled: bool = true,
+}
+
+/// Describes `err` through `std.Show`.
+///
+/// A derived `Show` starts with the type: `TooBig { n: 101 }`, `Error.Busy`. That name becomes
+/// `ty`, so errors which differ only in their fields share a type. Text in any other shape can't
+/// name its type, so `ty` is `Error`.
+pub fn Exception.from_error<E: std.Show>(err: E) -> Exception {
+    let text: str = std.text.show(err)
+    let end: u64 = 0
+    while end < text.len() && (std.text.is_ascii_alnum(text.byte(end)) || text.byte(end) == '_' || text.byte(end) == '.') {
+        end += 1
+    }
+    let first: u8 = if text.is_empty() { 0 } else { text.byte(0) }
+    let rest: view str = text[end..]
+    let named: bool = !text[0..end].ends_with(".") && !text[0..end].contains("..") && first >= 'A' && first <= 'Z' && (rest.is_empty() || rest.starts_with(" {") || rest.starts_with("("))
+    let ty: str = if named { text[0..end].clone() } else { "Error" }
+    Exception { ty, value: text }
+}
+
+/// Something that happened before the event.
+@derive(Eq, Show)
+pub struct Breadcrumb {
+    pub message: str = "",
+    /// A dotted name such as `db.query`.
+    pub category: str = "",
+    /// How Sentry renders it: `default`, `http`, `navigation`, `query` and others.
+    pub ty: str = "default",
+    pub level: Level = .Info,
+    pub data: Vec<Entry> = [],
+    /// Filled in when the breadcrumb is recorded.
+    pub timestamp: Option<std.time.Timestamp> = .None,
+}
+
+/// Who was affected.
+@derive(Eq, Show)
+pub struct User {
+    pub id: str = "",
+    pub email: str = "",
+    pub username: str = "",
+    pub ip_address: str = "",
+}
+
+/// The HTTP request being handled.
+@derive(Eq, Show)
+pub struct Request {
+    pub method: str = "",
+    pub url: str = "",
+    pub query_string: str = "",
+    pub headers: Vec<Tag> = [],
+}
+
+/// An event to report. Whatever is left empty is filled from the scope and options.
+@derive(Eq, Show)
+pub struct Event {
+    pub id: Option<EventId> = .None,
+    pub timestamp: Option<std.time.Timestamp> = .None,
+    pub level: Option<Level> = .None,
+    pub message: str = "",
+    /// The error chain, root cause first.
+    pub exceptions: Vec<Exception> = [],
+    pub logger: str = "",
+    /// The operation being performed, such as `GET /users/{id}`.
+    pub transaction: str = "",
+    pub release: str = "",
+    pub environment: str = "",
+    pub server_name: str = "",
+    pub tags: Vec<Tag> = [],
+    pub extra: Vec<Entry> = [],
+    /// Named objects such as `runtime` or your own.
+    pub contexts: Vec<Entry> = [],
+    pub breadcrumbs: Vec<Breadcrumb> = [],
+    pub user: Option<User> = .None,
+    pub request: Option<Request> = .None,
+    /// Overrides Sentry's grouping. `{{ default }}` stands for the default grouping.
+    pub fingerprint: Vec<str> = [],
+    /// Links the event to a trace.
+    pub trace: Option<std.log.SpanContext> = .None,
+}
+
+/// An event carrying only `message`.
+pub fn Event.from_message(message: str, level: Level = .Info) -> Event {
+    Event { message: message.clone(), level: .Some(level) }
+}
+
+/// An event for `err`, described by [[Exception.from_error]].
+pub fn Event.from_error<E: std.Show>(err: E) -> Event {
+    Event { exceptions: [Exception.from_error(err)], level: .Some(.Error) }
+}
+
+priv fn json_time(mut j: Json, t: Option<std.time.Timestamp>) {
+    if t is .Some(ts) { json_field(mut j, "timestamp", std.time.format_rfc3339(ts)) }
+}
+
+priv fn json_exceptions(mut j: Json, exceptions: Vec<Exception>) {
+    if exceptions.is_empty() { return }
+    json_key(mut j, "exception")
+    json_open(mut j, '{')
+    json_key(mut j, "values")
+    json_open(mut j, '[')
+    for e in exceptions {
+        json_open(mut j, '{')
+        json_field(mut j, "type", e.ty)
+        json_field(mut j, "value", e.value)
+        json_field(mut j, "module", e.module)
+        json_key(mut j, "mechanism")
+        json_open(mut j, '{')
+        json_field(mut j, "type", "generic")
+        json_key(mut j, "handled")
+        json_raw(mut j, if e.handled { "true" } else { "false" })
+        json_close(mut j, '}')
+        json_close(mut j, '}')
+    }
+    json_close(mut j, ']')
+    json_close(mut j, '}')
+}
+
+priv fn json_breadcrumbs(mut j: Json, crumbs: Vec<Breadcrumb>) {
+    if crumbs.is_empty() { return }
+    json_key(mut j, "breadcrumbs")
+    json_open(mut j, '{')
+    json_key(mut j, "values")
+    json_open(mut j, '[')
+    for c in crumbs {
+        json_open(mut j, '{')
+        json_time(mut j, c.timestamp)
+        json_field(mut j, "type", c.ty)
+        json_field(mut j, "category", c.category)
+        json_field(mut j, "message", c.message)
+        json_field(mut j, "level", c.level.as_str())
+        if !c.data.is_empty() {
+            json_key(mut j, "data")
+            json_entries(mut j, c.data)
+        }
+        json_close(mut j, '}')
+    }
+    json_close(mut j, ']')
+    json_close(mut j, '}')
+}
+
+priv fn json_contexts(mut j: Json, e: Event) {
+    if e.contexts.is_empty() && e.trace is .None { return }
+    json_key(mut j, "contexts")
+    json_open(mut j, '{')
+    json_members(mut j, e.contexts, e.trace is .Some)
+    if e.trace is .Some(t) {
+        json_key(mut j, "trace")
+        json_open(mut j, '{')
+        json_field(mut j, "type", "trace")
+        json_field(mut j, "trace_id", t.trace_id.to_hex())
+        json_field(mut j, "span_id", t.span_id.to_hex())
+        json_close(mut j, '}')
+    }
+    json_close(mut j, '}')
+}
+
+/// The event as Sentry's JSON payload.
+pub fn Event.to_json(e: Event) -> std.bytes.Bytes {
+    let j = json_new()
+    json_open(mut j, '{')
+    if e.id is .Some(id) { json_field(mut j, "event_id", id.to_hex()) }
+    json_time(mut j, e.timestamp)
+    json_field(mut j, "platform", "other")
+    json_field(mut j, "level", (e.level ?? Level.Error).as_str())
+    json_field(mut j, "logger", e.logger)
+    json_field(mut j, "transaction", e.transaction)
+    json_field(mut j, "release", e.release)
+    json_field(mut j, "environment", e.environment)
+    json_field(mut j, "server_name", e.server_name)
+    if !e.message.is_empty() {
+        json_key(mut j, "logentry")
+        json_open(mut j, '{')
+        json_field(mut j, "formatted", e.message)
+        json_close(mut j, '}')
+    }
+    json_exceptions(mut j, e.exceptions)
+    json_breadcrumbs(mut j, e.breadcrumbs)
+    json_tags(mut j, "tags", e.tags)
+    if !e.extra.is_empty() {
+        json_key(mut j, "extra")
+        json_entries(mut j, e.extra)
+    }
+    json_contexts(mut j, e)
+    if e.user is .Some(u) {
+        json_key(mut j, "user")
+        json_open(mut j, '{')
+        json_field(mut j, "id", u.id)
+        json_field(mut j, "email", u.email)
+        json_field(mut j, "username", u.username)
+        json_field(mut j, "ip_address", u.ip_address)
+        json_close(mut j, '}')
+    }
+    if e.request is .Some(r) {
+        json_key(mut j, "request")
+        json_open(mut j, '{')
+        json_field(mut j, "method", r.method)
+        json_field(mut j, "url", r.url)
+        json_field(mut j, "query_string", r.query_string)
+        json_tags(mut j, "headers", r.headers)
+        json_close(mut j, '}')
+    }
+    if !e.fingerprint.is_empty() {
+        json_key(mut j, "fingerprint")
+        json_open(mut j, '[')
+        for f in e.fingerprint { json_str(mut j, f) }
+        json_close(mut j, ']')
+    }
+    json_key(mut j, "sdk")
+    json_open(mut j, '{')
+    json_field(mut j, "name", SDK_NAME)
+    json_field(mut j, "version", SDK_VERSION)
+    json_close(mut j, '}')
+    json_close(mut j, '}')
+    let Json { out, .. } = move j
+    out
+}

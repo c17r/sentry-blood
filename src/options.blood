@@ -1,0 +1,58 @@
+/// SDK configuration.
+namespace sentry
+
+/// Why [[Options]] were refused.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidDsn { reason: Dsn.Error },
+    /// `sample_rate` is outside 0 to 1.
+    InvalidSampleRate,
+    /// `max_queue` is 0.
+    InvalidQueueCapacity,
+    InvalidHttpTimeout,
+    InvalidShutdownTimeout,
+}
+
+/// Long-lived SDK settings. To edit or drop events, write a [[Filter]] layer.
+pub struct Options {
+    /// Where to report. Empty turns the SDK off: nothing is captured or sent.
+    pub dsn: str = "",
+    /// The version of your program, such as `shop@1.4.0`.
+    pub release: str = "",
+    pub environment: str = "production",
+    pub server_name: str = "",
+    /// The share of events to send, from 0 to 1.
+    pub sample_rate: f64 = 1.0,
+    /// Include aggregate drop counts in outgoing envelopes and send remaining counts at shutdown.
+    pub send_client_reports: bool = true,
+    /// Breadcrumbs kept per scope.
+    pub max_breadcrumbs: u64 = 100,
+    /// Events that may wait to be sent. More are dropped and counted.
+    pub max_queue: u64 = 100,
+    /// How long one HTTP request may take.
+    pub http_timeout: std.time.Duration = std.time.millis(10_000),
+    /// How long to keep sending queued events after the program's work ends.
+    pub shutdown_timeout: std.time.Duration = std.time.millis(2_000),
+}
+
+/// Defaults overridden by `SENTRY_DSN`, `SENTRY_RELEASE` and `SENTRY_ENVIRONMENT`.
+pub fn Options.from_env() -> Options needs { std.sys.Env } {
+    let o = Options {}
+    if std.sys.Env.var_non_empty("SENTRY_DSN") is .Some(v) { o.dsn = v }
+    if std.sys.Env.var_non_empty("SENTRY_RELEASE") is .Some(v) { o.release = v }
+    if std.sys.Env.var_non_empty("SENTRY_ENVIRONMENT") is .Some(v) { o.environment = v }
+    o
+}
+
+/// Checks `o`, returning its parsed DSN, or `.None` when the SDK is off.
+priv fn options_check(o: Options) -> Option<Dsn> fails { Error } {
+    if !(o.sample_rate >= 0.0 && o.sample_rate <= 1.0) { fail .InvalidSampleRate }
+    if o.max_queue == 0 { fail .InvalidQueueCapacity }
+    if o.http_timeout.ns <= 0 { fail .InvalidHttpTimeout }
+    if o.shutdown_timeout.ns < 0 { fail .InvalidShutdownTimeout }
+    if o.dsn.trim().is_empty() { return .None }
+    match try Dsn.parse(o.dsn) {
+        .Ok(dsn) => .Some(dsn),
+        .Err(reason) => fail .InvalidDsn { reason },
+    }
+}

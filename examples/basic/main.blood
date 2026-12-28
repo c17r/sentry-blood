@@ -1,0 +1,39 @@
+/// Run with a project's SENTRY_DSN to send one example error.
+namespace basic
+
+@derive(Show)
+struct OutOfStock { sku: str }
+
+fn checkout() -> Option<sentry.EventId> needs { sentry.Hub } {
+    sentry.Hub.set_tag("component", "checkout")
+    sentry.Hub.add_breadcrumb(sentry.Breadcrumb { category: "cart", message: "Checking availability" })
+    sentry.Hub.capture_error(OutOfStock { sku: "example" })
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        let client = try {
+            sentry.Client.new(sentry.Options.from_env())?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("Invalid Sentry configuration ($err)")
+                return 1
+            },
+        }
+        defer client.close()
+        if !client.is_enabled() {
+            std.sys.Stdio.eprintln("Set SENTRY_DSN to send an example error. Nothing sent.")
+            return 0
+        }
+        let id = client.run() {
+            provide { sentry.Filter.None, sentry.Hub.Live(client) } { checkout() }
+        }
+        if client.sent() == 1 && id is .Some(event_id) {
+            std.sys.Stdio.eprintln("Sent event ${event_id.to_hex()}")
+            return 0
+        }
+        let reason = client.last_error() ?? "event dropped"
+        std.sys.Stdio.eprintln("Delivery failed ($reason)")
+        1
+    }
+}

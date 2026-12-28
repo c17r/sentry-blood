@@ -1,0 +1,345 @@
+/// Offline end-to-end tests. The HTTP stub records requests made by the worker.
+namespace sentry
+
+priv const TEST_DSN: str = "https://public@example.org/42"
+priv const ENDPOINT: str = "/api/42/envelope/"
+
+priv fn envelope_text(req: http.ClientRequest) -> str {
+    let .Bytes { data } = req.body else { return "" }
+    if req.headers.get("Content-Encoding") == .Some("gzip") {
+        let raw = std.compress.gzip.decompress(data.view_of(), 65536) ?? []
+        return std.text.from_utf8_lossy(raw.view_of())
+    }
+    std.text.from_utf8_lossy(data.view_of())
+}
+
+test "worker sends the captured ID, scoped error and options in a Sentry envelope" {
+    let c = Client.new(Options { dsn: TEST_DSN, release: "shop@1", environment: "test" })?
+    defer c.close()
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(ENDPOINT, 200, "{}")
+        let id = c.run() {
+            provide { Filter.None, Hub.Live(c) } {
+                Hub.set_tag("site", "shop")
+                let captured = Hub.with_scope() {
+                    Hub.set_user(.Some(User { id: "42" }))
+                    Hub.capture_error(TooBig { n: 3 })
+                }
+                assert Hub.scope().user is .None
+                assert Hub.last_event_id() == captured
+                captured
+            }
+        }
+        assert c.sent() == 1 && c.discarded().total() == 0 && c.last_error() is .None
+        assert http.ClientStubCtrl.open_body_count() == 0
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1
+        let req = requests[0].clone()
+        assert req.method == .Post && req.url == "https://example.org/api/42/envelope/"
+        assert req.headers.get("Content-Type") == .Some("application/x-sentry-envelope")
+        assert req.headers.get("X-Sentry-Auth") == .Some(Dsn.parse(TEST_DSN)?.auth_header())
+        let lines = envelope_text(req).split("\n")
+        let head_bytes = std.bytes.of_str(lines[0])
+        let head = std.json.Cursor.new(head_bytes.view_of())
+        let item_bytes = std.bytes.of_str(lines[1])
+        let item = std.json.Cursor.new(item_bytes.view_of())
+        let event_bytes = std.bytes.of_str(lines[2])
+        let event = std.json.Cursor.new(event_bytes.view_of())
+        let hex = head.field("event_id")?.as_str()?
+        assert id is .Some(actual) && actual.to_hex() == hex && hex.len() == 32
+        assert item.field("type")?.as_str()? == "event" && item.field("length")?.as_u64()? == lines[2].len()
+        assert event.field("event_id")?.as_str()? == hex
+        assert event.field("release")?.as_str()? == "shop@1"
+        assert event.field("environment")?.as_str()? == "test"
+        assert event.field("tags")?.field("site")?.as_str()? == "shop"
+        assert event.field("user")?.field("id")?.as_str()? == "42"
+        assert event.field("exception")?.field("values")?.index(0)?.field("type")?.as_str()?.ends_with("TooBig")
+    }
+}
+
+test "worker compresses large messages and drains on application failure" {
+    let c = Client.new(Options { dsn: TEST_DSN })?
+    defer c.close()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(ENDPOINT, 202, "")
+        let message = std.text.repeat("large\n", 300)
+        let failed: bool = try {
+            let _: u64 = c.run() {
+                provide { Filter.None, Hub.Live(c) } {
+                    let _ = Hub.capture_message(message, .Warning)
+                    fail TooBig { n: 9 }
+                }
+            }
+            false
+        } catch { TooBig { n } => n == 9 }
+        assert failed && c.sent() == 1
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].headers.get("Content-Encoding") == .Some("gzip")
+        let lines = envelope_text(reqs[0]).split("\n")
+        let event_bytes = std.bytes.of_str(lines[2])
+        let event = std.json.Cursor.new(event_bytes.view_of())
+        assert event.field("logentry")?.field("formatted")?.as_str()? == message
+    }
+}
+
+test "repeated quota headers on success suppress errors but allow a client report" {
+    let c = Client.new(Options { dsn: TEST_DSN })?
+    defer c.close()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let headers = http.ClientHeaders.new()
+        headers.append("X-Sentry-Rate-Limits", "30:transaction:key")?
+        headers.append("X-Sentry-Rate-Limits", "60:error:key")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Any, 200, move headers, []))
+        c.run() {
+            provide { Filter.None, Hub.Live(c) } {
+                for i in 0..3u64 { let _ = Hub.capture_message("test $i") }
+            }
+        }
+        assert c.sent() == 1 && c.discarded().ratelimit_backoff == 2
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2 && envelope_text(reqs[1]).contains("ratelimit_backoff")
+        assert !envelope_text(reqs[1]).contains("test 1")
+    }
+}
+
+test "a full queue never blocks and flush can time out" {
+    let c = Client.new(Options { dsn: TEST_DSN, max_queue: 1 })?
+    defer c.close()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()), Filter.None, Hub.Live(c) } {
+        assert Hub.capture_message("queued") is .Some
+        assert Hub.capture_message("dropped") is .None
+        assert !Hub.flush(std.time.millis(0))
+        assert !Hub.flush(std.time.millis(7))
+        assert c.discarded().queue_overflow == 1
+    }
+}
+
+test "empty DSN disables capture and makes no HTTP requests" {
+    let c = Client.new(Options {})?
+    defer c.close()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        c.run() {
+            provide { Filter.None, Hub.Live(c) } {
+                assert !Hub.is_enabled() && Hub.capture_message("disabled") is .None
+            }
+        }
+        assert http.ClientStubCtrl.request_count() == 0 && c.discarded().total() == 0
+    }
+}
+
+test "HTTP 429 is counted locally without a duplicate client report" {
+    let c = Client.new(Options { dsn: TEST_DSN })?
+    defer c.close()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(ENDPOINT, 429, "")
+        c.run() {
+            provide { Filter.None, Hub.Live(c) } {
+                let _ = Hub.capture_message("rejected")
+                let _ = Hub.capture_message("backed off")
+            }
+        }
+        assert http.ClientStubCtrl.request_count() == 1
+        assert c.sent() == 0 && c.discarded().rejected == 1 && c.discarded().ratelimit_backoff == 1
+        assert c.last_error() == .Some("Sentry answered 429")
+    }
+}
+
+test "HTTP errors produce a send_error report without retrying the event" {
+    let c = Client.new(Options { dsn: TEST_DSN })?
+    defer c.close()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(ENDPOINT, 503, "")
+        c.run() {
+            provide { Filter.None, Hub.Live(c) } { let _ = Hub.capture_message("unavailable") }
+        }
+        assert c.sent() == 0 && c.discarded().send_error == 1
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        let report = envelope_text(reqs[1])
+        assert report.contains("client_report") && report.contains("send_error") && !report.contains("unavailable")
+        assert report.contains("\"timestamp\":0,")
+    }
+}
+
+test "sampling can drop every event with client reports turned off" {
+    let c = Client.new(Options { dsn: TEST_DSN, sample_rate: 0.0, send_client_reports: false })?
+    defer c.close()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        c.run() {
+            provide { Filter.None, Hub.Live(c) } { assert Hub.capture_message("sampled") is .None }
+        }
+        assert c.discarded().sample_rate == 1 && http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a network failure drops the event and returns a diagnostic without credentials" {
+    let c = Client.new(Options { dsn: "https://public:secret@example.org/42", send_client_reports: false })?
+    defer c.close()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_error(.Post, .Any, .Transport { detail: "request to https://public@example.org/42" })
+        c.run() {
+            provide { Filter.None, Hub.Live(c) } { let _ = Hub.capture_message("offline") }
+        }
+        assert c.sent() == 0 && c.discarded().network_error == 1
+        assert c.last_error() == .Some("transport failed")
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1 && !envelope_text(reqs[0]).contains("secret")
+    }
+}
+
+test "response body failures do not lose a received 429" {
+    let c = Client.new(Options { dsn: TEST_DSN })?
+    defer c.close()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.set_default_reply(.Some(.BodyErr { status: 429, kind: .BodyRead { detail: "broken body" } }))
+        c.run() {
+            provide { Filter.None, Hub.Live(c) } {
+                let _ = Hub.capture_message("rejected")
+                let _ = Hub.capture_message("should back off")
+            }
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0
+        assert http.ClientStubCtrl.request_count() == 1
+        assert c.discarded().rejected == 1 && c.discarded().ratelimit_backoff == 1
+    }
+}
+
+@tag("vm")
+test "inline scheduler drains during run and a closed client ignores capture" {
+    let c = Client.new(Options { dsn: TEST_DSN, max_queue: 1 })?
+    defer c.close()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(ENDPOINT, 200, "")
+        c.run() {
+            provide { Filter.None, Hub.Live(c) } {
+                for i in 0..4u64 { assert Hub.capture_message("event $i") is .Some }
+                assert Hub.flush(std.time.millis(50)) && c.sent() == 4
+            }
+        }
+        provide { Filter.None, Hub.Live(c) } {
+            assert !Hub.is_enabled() && Hub.capture_message("closed") is .None
+        }
+        assert http.ClientStubCtrl.request_count() == 4 && c.discarded().total() == 0
+    }
+}
+
+/// Hold the first response until Client.run closes the queue. Bound the wait so a
+/// scheduling failure can fail the assertion instead of hanging the test.
+priv layer HoldResponse(c: Client, started: std.sync.Channel<bool>): http.Client needs { http.Client, std.sys.Clock } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let opened = http.Client.open(req)?
+        let _ = started.try_send(true)
+        let until = std.sys.Clock.now() + 3_000_000_000
+        while c.is_enabled() && std.sys.Clock.now() < until {
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        opened
+    }
+    ..
+}
+
+test "zero shutdown budget allows the in-flight request and drops the queued event" {
+    let c = Client.new(Options { dsn: TEST_DSN, shutdown_timeout: std.time.millis(0) })?
+    defer c.close()
+    let started = std.sync.Channel.new<bool>(1)
+    defer { let _ = std.sync.Channel.into_vec<bool>(move started) }
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), HoldResponse(c, started) } {
+        http.ClientStubCtrl.on_post(ENDPOINT, 200, "")
+        c.run() {
+            provide { Filter.None, Hub.Live(c) } {
+                let _ = Hub.capture_message("in flight")
+                assert started.recv_timeout(2_000_000_000) is .Ok(true)
+                assert http.ClientStubCtrl.request_count() == 1 && c.sent() == 0
+                let _ = Hub.capture_message("queued")
+            }
+        }
+        assert c.sent() == 1 && c.discarded().network_error == 1
+        assert c.last_error() == .Some("shutdown timeout ran out")
+        assert http.ClientStubCtrl.request_count() == 1 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "cancelling the application scope does not stop an idle worker" {
+    let c = Client.new(Options { dsn: TEST_DSN, max_queue: 1 })?
+    defer c.close()
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(ENDPOINT, 200, "")
+        scope {
+            let outer = std.tasks.scope_token()
+            c.run() {
+                provide { Filter.None, Hub.Live(c) } {
+                    let _ = Hub.capture_message("before")
+                    assert Hub.flush(std.time.millis(1000))
+                    outer.cancel()
+                    for i in 0..3u64 {
+                        assert Hub.capture_message("cleanup $i") is .Some
+                        assert Hub.flush(std.time.millis(1000))
+                    }
+                }
+            }
+        }
+        assert c.sent() == 4 && c.discarded().total() == 0
+    }
+}
+
+/// Pause inside the transport until the test cancels the enclosing application scope.
+/// The zero-duration sleep observes the worker's cancellation token without a timing race.
+priv layer CancelDuringOpen(started: std.sync.Channel<bool>, resume: std.sync.Channel<bool>): http.Client needs { http.Client, std.tasks.Tasks } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let _ = started.try_send(true)
+        if resume.recv_timeout(3_000_000_000) is .Err || (try std.tasks.sleep(std.time.millis(0))) is .Err {
+            fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: .Cancelled }
+        }
+        http.Client.open(req)?
+    }
+    ..
+}
+
+test "cancelling the application scope does not interrupt an in-flight delivery" {
+    let c = Client.new(Options { dsn: TEST_DSN, send_client_reports: false })?
+    defer c.close()
+    let started = std.sync.Channel.new<bool>(1)
+    defer { let _ = std.sync.Channel.into_vec<bool>(move started) }
+    let resume = std.sync.Channel.new<bool>(1)
+    defer { let _ = std.sync.Channel.into_vec<bool>(move resume) }
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CancelDuringOpen(started, resume) } {
+        http.ClientStubCtrl.on_post(ENDPOINT, 200, "")
+        scope {
+            let outer = std.tasks.scope_token()
+            c.run() {
+                provide { Filter.None, Hub.Live(c) } {
+                    let _ = Hub.capture_message("in flight")
+                    assert started.recv_timeout(2_000_000_000) is .Ok(true)
+                    outer.cancel()
+                    let _ = resume.try_send(true)
+                    assert Hub.flush(std.time.millis(1000))
+                }
+            }
+        }
+        assert c.sent() == 1 && c.discarded().total() == 0
+    }
+}
+
+/// ClientFetch can return a response error without a usable response head.
+priv layer MissingHead: http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        fail http.ClientError.Response {
+            method: req.method, url: req.url.clone(), status: 0,
+            headers: http.ClientHeaders.new(), body: [],
+            kind: .BodyTooLarge { seen: 100000, max: 65536 },
+        }
+    }
+    ..
+}
+
+test "missing HTTP status counts as a transport failure" {
+    let c = Client.new(Options { dsn: TEST_DSN, send_client_reports: false })?
+    defer c.close()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), MissingHead } {
+        c.run() {
+            provide { Filter.None, Hub.Live(c) } { let _ = Hub.capture_message("hello") }
+        }
+        assert c.discarded().network_error == 1 && c.discarded().send_error == 0
+        assert c.last_error() == .Some("missing HTTP response status")
+    }
+}

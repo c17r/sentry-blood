@@ -1,0 +1,53 @@
+/// `std.Log` integration.
+namespace sentry
+
+/// Which log events [[LogSink]] uses.
+@derive(Copy, Eq, Show)
+pub struct LogSink.Options {
+    /// Turn off event creation to keep only breadcrumbs.
+    pub capture_events: bool = true,
+    /// Events at this level or above are reported to Sentry when capture_events is enabled.
+    pub event_level: std.log.Level = .Error,
+    /// Events at this level or above, and below `event_level`, become breadcrumbs.
+    pub breadcrumb_level: std.log.Level = .Info,
+}
+
+/// Turns log events into breadcrumbs and reports, then passes them on to the outer `std.Log`.
+///
+/// Provide it inside the `provide` that holds [[Hub.Live]] and your other log sinks. Spans pass
+/// through untouched.
+pub layer LogSink(options: LogSink.Options): std.Log needs { std.Log, Hub } {
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        (Hub.is_enabled() && (level >= options.breadcrumb_level || (options.capture_events && level >= options.event_level)))
+            || std.Log.enabled(level, target)
+    }
+
+    fn emit(
+        level: std.log.Level,
+        target: str,
+        ctx: Option<std.log.SpanContext>,
+        msg: str,
+        fields: [std.log.Field],
+    ) {
+        let report = options.capture_events && level >= options.event_level
+        if (report || level >= options.breadcrumb_level) && Hub.is_enabled() {
+            let data: Vec<Entry> = [entry_of_field(f) for f in fields]
+            if report {
+                let event = Event.from_message(msg, Level.from_log(level))
+                event.logger = target.clone()
+                event.extra = data
+                event.trace = ctx
+                let _ = Hub.capture(move event)
+            } else {
+                Hub.add_breadcrumb(Breadcrumb {
+                    message: msg.clone(),
+                    category: if target.is_empty() { "log" } else { target.clone() },
+                    level: Level.from_log(level),
+                    data,
+                })
+            }
+        }
+        if std.Log.enabled(level, target) { std.Log.emit(level, target, ctx, msg, fields) }
+    }
+    ..
+}

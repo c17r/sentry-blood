@@ -1,0 +1,107 @@
+/// Sentry DSN parsing and the endpoint and credentials derived from it.
+namespace sentry
+
+/// Why a DSN was refused. Never holds the DSN itself, which contains a key.
+@derive(Copy, Eq, Show)
+pub enum Dsn.Error {
+    /// Not a URL.
+    Malformed,
+    /// The scheme is neither `https` nor `http`.
+    UnsupportedScheme,
+    /// No public key before the `@`.
+    MissingPublicKey,
+    /// No host after the `@`.
+    MissingHost,
+    /// The path does not end in a numeric project ID.
+    InvalidProjectId,
+}
+
+/// A parsed DSN: `https://PUBLIC_KEY@HOST[:PORT][/PATH]/PROJECT_ID`.
+@derive(Eq)
+pub struct Dsn {
+    priv scheme: str,
+    priv public_key: str,
+    priv authority: str,
+    priv path: str,
+    priv project_id: str,
+}
+
+priv fn is_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+/// Whether `s` can sit in a comma-separated `X-Sentry-Auth` value unquoted.
+priv fn is_key(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_alnum(s.byte(i)) && s.byte(i) != '-' && s.byte(i) != '_' { return false }
+    }
+    true
+}
+
+/// Offset just past the last `/` in `s`, or 0.
+priv fn after_last_slash(s: str) -> u64 {
+    let end: u64 = s.len()
+    while end > 0 && s.byte(end - 1) != '/' { end -= 1 }
+    end
+}
+
+/// Parses `text`. A legacy secret key (`PUBLIC:SECRET@`) is accepted and dropped.
+pub fn Dsn.parse(text: str) -> Dsn fails { Dsn.Error } {
+    let trimmed: str = text.trim()
+    let url = try { std.url.parse_view(trimmed)? } catch { std.Malformed { .. } => fail .Malformed }
+    let scheme: str = if std.text.eq_ignore_ascii_case(url.scheme, "https") {
+        "https"
+    } else if std.text.eq_ignore_ascii_case(url.scheme, "http") {
+        "http"
+    } else {
+        fail .UnsupportedScheme
+    }
+    let colon: u64 = url.userinfo.find(":") ?? url.userinfo.len()
+    let public_key: str = url.userinfo[0..colon].clone()
+    if !is_key(public_key) { fail .MissingPublicKey }
+    if url.host.is_empty() { fail .MissingHost }
+    if url.port is .Some(0) { fail .Malformed }
+    let authority: str = url.host.to_owned()
+    if url.port is .Some(port) { authority.push(":$port") }
+
+    let end: u64 = url.path.len()
+    while end > 0 && url.path.byte(end - 1) == '/' { end -= 1 }
+    let full: str = url.path[0..end].clone()
+    let split: u64 = after_last_slash(full)
+    let project_id: str = full[split..].clone()
+    if !is_digits(project_id) || url.query is .Some || url.fragment is .Some { fail .InvalidProjectId }
+    let prefix_end = split
+    while prefix_end > 0 && full.byte(prefix_end - 1) == '/' { prefix_end -= 1 }
+    let path: str = full[0..prefix_end].clone()
+    Dsn { scheme, public_key, authority, path, project_id }
+}
+
+/// The public key.
+pub fn Dsn.public_key(d: Dsn) -> view str { d.public_key }
+
+/// The project ID.
+pub fn Dsn.project_id(d: Dsn) -> view str { d.project_id }
+
+/// The DSN without any secret key.
+pub fn Dsn.to_str(d: Dsn) -> str {
+    "${d.scheme}://${d.public_key}@${d.authority}${d.path}/${d.project_id}"
+}
+
+/// Where envelopes are posted.
+pub fn Dsn.envelope_url(d: Dsn) -> str {
+    "${d.scheme}://${d.authority}${d.path}/api/${d.project_id}/envelope/"
+}
+
+/// The `X-Sentry-Auth` header value.
+pub fn Dsn.auth_header(d: Dsn) -> str {
+    "Sentry sentry_version=7, sentry_client=$SDK_NAME/$SDK_VERSION, sentry_key=${d.public_key}"
+}
+
+/// Whether events travel over cleartext HTTP, which `http`'s clients refuse by default.
+pub fn Dsn.is_cleartext(d: Dsn) -> bool { d.scheme == "http" }

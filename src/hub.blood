@@ -1,0 +1,301 @@
+/// The capture service: what application and library code calls.
+namespace sentry
+
+/// Names one pushed scope, so it can be popped.
+pub linear struct ScopeToken { priv id: u64, priv job: u64 }
+
+/// Makes a token. For writing your own [[Hub]] layer.
+pub fn ScopeToken.new(id: u64) -> ScopeToken { ScopeToken { id, job: std.tasks.job_id() } }
+
+/// Consumes a token and returns its number. For writing your own [[Hub]] layer.
+pub fn ScopeToken.into_id(move t: ScopeToken) -> u64 {
+    let ScopeToken { id, .. } = move t
+    id
+}
+
+/// Edits or drops what is about to leave the program, such as to remove personal data. Other SDKs
+/// call these hooks `before_send` and `before_breadcrumb`. They run on the capturing task and must
+/// not capture anything themselves, including through a logger wired to LogSink.
+pub shareable service Filter default Filter.None {
+    /// Sees the complete event, scope and options applied. `.None` drops it.
+    fn event(move event: Event) -> Option<Event>;
+    /// Sees each breadcrumb as it is recorded. `.None` drops it.
+    fn breadcrumb(move crumb: Breadcrumb) -> Option<Breadcrumb>;
+}
+
+/// Lets everything through.
+pub layer Filter.None: Filter {
+    fn event(move event: Event) -> Option<Event> { .Some(event) }
+    fn breadcrumb(move crumb: Breadcrumb) -> Option<Breadcrumb> { .Some(crumb) }
+}
+
+/// Reports events and holds the scopes that enrich them.
+///
+/// Without a layer it does nothing, so a library can ask for `needs { sentry.Hub }` and work in
+/// programs that don't use Sentry.
+///
+/// Each job has its own stack of scopes above one global scope. An edit goes to the job's top
+/// scope, or to the global one if it has none. A forked task starts from the global scope: to
+/// hand it yours, take `Hub.scope()` before the fork and call [[Hub.with_scope_from]] in it.
+pub shareable service Hub default Hub.Null {
+    /// Whether captured events go anywhere.
+    fn is_enabled() -> bool;
+    /// Reports `event`. `.None` if it was dropped.
+    fn capture(move event: Event) -> Option<EventId>;
+    /// Records a breadcrumb on the active scope.
+    fn add_breadcrumb(move crumb: Breadcrumb);
+    /// Edits the active scope.
+    fn update(move change: Scope.Change);
+    /// Copies the active scope.
+    fn scope() -> Scope;
+    /// Makes `scope` active for this job. Prefer [[Hub.with_scope]].
+    fn push_scope(move scope: Scope) -> ScopeToken;
+    /// Ends a pushed scope.
+    fn pop_scope(move token: ScopeToken);
+    /// Whether capture was attempted here, even if the event was dropped.
+    fn capture_attempted() -> bool;
+    /// The last event reported from this job's active scope.
+    fn last_event_id() -> Option<EventId>;
+    /// Waits until captured events are sent. `false` on timeout.
+    fn flush(timeout: std.time.Duration) -> bool;
+}
+
+/// Does nothing.
+pub layer Hub.Null: Hub {
+    fn is_enabled() -> bool { false }
+    fn capture(move _event: Event) -> Option<EventId> { .None }
+    fn add_breadcrumb(move _crumb: Breadcrumb) {}
+    fn update(move _change: Scope.Change) {}
+    fn scope() -> Scope { Scope {} }
+    fn push_scope(move _scope: Scope) -> ScopeToken { ScopeToken.new(0) }
+    fn pop_scope(move token: ScopeToken) { let _ = ScopeToken.into_id(move token) }
+    fn capture_attempted() -> bool { false }
+    fn last_event_id() -> Option<EventId> { .None }
+    fn flush(_timeout: std.time.Duration) -> bool { true }
+}
+
+priv struct ActiveScope {
+    priv id: u64,
+    priv scope: Scope,
+    priv attempted: bool = false,
+    priv last: Option<EventId> = .None,
+}
+
+priv struct Scopes {
+    priv global: ActiveScope = ActiveScope { id: 0, scope: Scope {} },
+    priv jobs: Map<u64, Vec<ActiveScope>> = Map.new(),
+}
+
+priv fn Scopes.top(s: Scopes, job: u64) -> view ActiveScope {
+    let .Some(i) = s.jobs.index_of_opt(job) else { return s.global }
+    let stack = s.jobs.values_view()
+    stack[i][stack[i].len() - 1]
+}
+
+priv fn edit_top(mut s: Scopes, job: u64, edit: |mut ActiveScope| -> ()) {
+    let .Some(i) = s.jobs.index_of_opt(job) else {
+        edit(mut s.global)
+        return
+    }
+    let stacks = s.jobs.values_view_mut()
+    let last = stacks[i].len() - 1
+    edit(mut stacks[i][last])
+}
+
+/// A nested capture also counts for the enclosing request, even if a filter drops it.
+priv fn record_capture(mut s: Scopes, job: u64, id: Option<EventId>) {
+    // A child can inherit a request through with_scope_from. Mark the original request
+    // even on a dropped capture. A stale snapshot must never suppress a later request.
+    let origin = s.top(job).scope.request_origin
+    if id is .None && origin is .Some(request) && request.job != job && s.jobs.index_of_opt(request.job) is .Some(i) {
+        s.jobs.with_value_mut(i, { mut stack =>
+            for k in 0..stack.len() {
+                if stack[k].scope.request_origin == origin { stack[k].attempted = true }
+            }
+        })
+    }
+    s.global.attempted = true
+    if id is .Some { s.global.last = id }
+    if s.jobs.index_of_opt(job) is .Some(i) {
+        let stacks = s.jobs.values_view_mut()
+        for k in 0..stacks[i].len() {
+            stacks[i][k].attempted = true
+            if id is .Some { stacks[i][k].last = id }
+        }
+    }
+}
+
+priv fn scopes_close(move s: std.sync.Mutex<Scopes>) {
+    let _ = std.sync.Mutex.into_inner<Scopes>(move s)
+}
+
+/// Whether to keep an event at `rate`.
+priv fn sampled(rate: f64) -> bool needs { std.sys.Random, std.sys.Clock } {
+    if rate >= 1.0 { return true }
+    if rate <= 0.0 { return false }
+    // 53 random bits give an even spread over [0, 1).
+    (random_u64() >> 11).to_f64() / 9007199254740992.0 < rate
+}
+
+/// Reports through `client`. Needs [[Client.run]] around it to send anything.
+pub layer Hub.Live(client: Client): Hub needs { std.sys.Clock, std.sys.Random, http.Client, Filter } {
+    let scopes: std.sync.Mutex<Scopes> = std.sync.Mutex.new<Scopes>(Scopes {})
+    defer scopes_close(move scopes)
+
+    fn is_enabled() -> bool { client.is_enabled() }
+
+    fn capture(move event: Event) -> Option<EventId> {
+        if !client.is_enabled() { return .None }
+        let job = std.tasks.job_id()
+        let keep = sampled(client.options.sample_rate)
+        let snapshot: Option<Scope> = std.sync.Mutex.with(scopes, { mut s =>
+            record_capture(mut s, job, .None)
+            if keep { .Some(s.top(job).scope.clone()) } else { .None }
+        })
+        let .Some(active) = snapshot else {
+            std.sync.Shared.with_mutex(client.state, { mut st => st.discarded.sample_rate += 1 })
+            return .None
+        }
+        active.fill(mut event, client.options.max_breadcrumbs)
+        let id: EventId = event.id ?? random_event_id()
+        event.id = .Some(id)
+        if event.timestamp is .None { event.timestamp = .Some(std.sys.Clock.wall()) }
+        if event.release.is_empty() { event.release = client.options.release.clone() }
+        if event.environment.is_empty() { event.environment = client.options.environment.clone() }
+        if event.server_name.is_empty() { event.server_name = client.options.server_name.clone() }
+        let .Some(ready) = Filter.event(move event) else {
+            std.sync.Shared.with_mutex(client.state, { mut st => st.discarded.before_send += 1 })
+            return .None
+        }
+        // The returned ID must be the one Sentry stores, whatever the filter did.
+        ready.id = .Some(id)
+        if !client_enqueue(client, move ready) { return .None }
+        std.sync.Mutex.with(scopes, { mut s => record_capture(mut s, job, .Some(id)) })
+        .Some(id)
+    }
+
+    fn add_breadcrumb(move crumb: Breadcrumb) {
+        let max = client.options.max_breadcrumbs
+        if !client.is_enabled() || max == 0 { return }
+        if crumb.timestamp is .None { crumb.timestamp = .Some(std.sys.Clock.wall()) }
+        let ready = Filter.breadcrumb(move crumb)
+        if ready is .None { return }
+        let job = std.tasks.job_id()
+        std.sync.Mutex.with(scopes, { mut s =>
+            edit_top(mut s, job, { mut a =>
+                if std.mem.take(mut ready) is .Some(c) { a.scope.add_breadcrumb(move c, max) }
+            })
+        })
+    }
+
+    fn update(move change: Scope.Change) {
+        let job = std.tasks.job_id()
+        let slot: Option<Scope.Change> = .Some(change)
+        std.sync.Mutex.with(scopes, { mut s =>
+            edit_top(mut s, job, { mut a =>
+                if std.mem.take(mut slot) is .Some(c) { a.scope.apply(move c) }
+            })
+        })
+    }
+
+    fn scope() -> Scope {
+        let job = std.tasks.job_id()
+        std.sync.Mutex.with(scopes, { s => s.top(job).scope.clone() })
+    }
+
+    fn push_scope(move scope: Scope) -> ScopeToken {
+        let id = std.sync.next_unique_id()
+        let job = std.tasks.job_id()
+        let slot: Option<ActiveScope> = .Some(ActiveScope { id, scope })
+        std.sync.Mutex.with(scopes, { mut s =>
+            if std.mem.take(mut slot) is .Some(a) { s.jobs.push_entry(job, move a) }
+        })
+        ScopeToken.new(id)
+    }
+
+    fn pop_scope(move token: ScopeToken) {
+        let ScopeToken { id, job } = move token
+        std.sync.Mutex.with(scopes, { mut s =>
+            if s.jobs.index_of_opt(job) is .Some(i) {
+                s.jobs.with_value_mut(i, { mut stack =>
+                    let k = stack.len()
+                    while k > 0 {
+                        k -= 1
+                        if stack[k].id == id {
+                            let _ = stack.try_remove(k)
+                            break
+                        }
+                    }
+                })
+                if s.jobs.values_view()[i].is_empty() { let _ = s.jobs.remove(job) }
+            }
+        })
+    }
+
+    fn capture_attempted() -> bool {
+        let job = std.tasks.job_id()
+        std.sync.Mutex.with(scopes, { s => s.top(job).attempted })
+    }
+
+    fn last_event_id() -> Option<EventId> {
+        let job = std.tasks.job_id()
+        std.sync.Mutex.with(scopes, { s => s.top(job).last })
+    }
+
+    fn flush(timeout: std.time.Duration) -> bool { client.flush(timeout) }
+}
+
+/// Reports `err`, described by [[Exception.from_error]].
+pub fn Hub.capture_error<E: std.Show>(err: E) -> Option<EventId> needs { Hub } {
+    if !Hub.is_enabled() { return .None }
+    Hub.capture(Event.from_error(err))
+}
+
+/// Reports the error in `r`, if any, and hands `r` back, so a failure can be reported on its way
+/// up: `sentry.Hub.report(try load(path))?`.
+pub fn Hub.report<T, E: std.Show>(move r: Result<T, E>) -> Result<T, E> needs { Hub } {
+    if r is .Err(e) { let _ = Hub.capture_error(e) }
+    r
+}
+
+/// Reports `message`.
+pub fn Hub.capture_message(message: str, level: Level = .Info) -> Option<EventId> needs { Hub } {
+    if !Hub.is_enabled() { return .None }
+    Hub.capture(Event.from_message(message, level))
+}
+
+/// Tags events from the active scope. Tags are searchable; keep values short.
+pub fn Hub.set_tag(key: str, value: str) needs { Hub } {
+    Hub.update(.Tag(Tag { key: key.clone(), value: value.clone() }))
+}
+
+/// Attaches unindexed data to events from the active scope.
+pub fn Hub.set_extra(key: str, move value: Value) needs { Hub } {
+    Hub.update(.Extra(Entry { key: key.clone(), value }))
+}
+
+/// Attaches a named object to events from the active scope.
+pub fn Hub.set_context(key: str, move entries: Vec<Entry>) needs { Hub } {
+    Hub.update(.Context(Entry { key: key.clone(), value: .Object(entries) }))
+}
+
+/// Sets or clears the affected user on the active scope.
+pub fn Hub.set_user(move user: Option<User>) needs { Hub } { Hub.update(.User(user)) }
+
+/// Names the operation events from the active scope belong to.
+pub fn Hub.set_transaction(name: str) needs { Hub } { Hub.update(.Transaction(name.clone())) }
+
+/// Runs `body` in a copy of the active scope. Edits made inside end with it.
+pub fn Hub.with_scope<R: ?Discard>(body: () -> R from { body } fails E) -> R needs { Hub } fails E {
+    Hub.with_scope_from(Hub.scope(), body)?
+}
+
+/// Runs `body` in `scope`. Use it to carry a scope into a forked task.
+pub fn Hub.with_scope_from<R: ?Discard>(
+    move scope: Scope,
+    body: () -> R from { body } fails E,
+) -> R needs { Hub } fails E {
+    let token = Hub.push_scope(move scope)
+    defer Hub.pop_scope(move token)
+    body()?
+}

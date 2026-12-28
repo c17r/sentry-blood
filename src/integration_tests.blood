@@ -1,0 +1,253 @@
+/// Tests of the layers application code can compose with Hub.Live.
+namespace sentry
+
+priv layer Scrub: Filter {
+    fn event(move event: Event) -> Option<Event> {
+        if event.message == "ignore" { return .None }
+        event.user = .None
+        event.id = .None
+        .Some(event)
+    }
+    fn breadcrumb(move crumb: Breadcrumb) -> Option<Breadcrumb> {
+        if crumb.category == "private" { .None } else { .Some(crumb) }
+    }
+}
+
+test "filter edits the merged event, preserves its ID and reports drops" {
+    let c = Client.new(Options { dsn: TEST_DSN })?
+    defer c.close()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(ENDPOINT, 200, "")
+        let id = c.run() {
+            provide { Scrub, Hub.Live(c) } {
+                Hub.set_user(.Some(User { id: "sensitive" }))
+                Hub.add_breadcrumb(Breadcrumb { category: "private", message: "sensitive" })
+                assert Hub.capture_message("ignore") is .None
+                Hub.capture_message("keep")
+            }
+        }
+        assert c.sent() == 1 && c.discarded().before_send == 1
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        let body = envelope_text(reqs[0])
+        assert body.contains("before_send") && body.contains("keep") && !body.contains("sensitive")
+        assert id is .Some(actual) && body.contains(actual.to_hex())
+    }
+}
+
+test "log sink turns structured info into breadcrumbs and errors into events" {
+    let c = Client.new(Options { dsn: TEST_DSN })?
+    defer c.close()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, std.Log.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(ENDPOINT, 200, "")
+        c.run() {
+            provide { Filter.None, Hub.Live(c), LogSink(LogSink.Options {}) } {
+                std.Log.debug("too verbose", [])
+                std.Log.info("connecting", [.Str("db", "inventory")])
+                std.Log.error("unreachable", [.Uint("attempts", 3)])
+                assert Hub.scope().breadcrumbs.len() == 1
+            }
+        }
+        assert c.sent() == 1
+        let reqs = http.ClientStubCtrl.requests()
+        let body = envelope_text(reqs[0])
+        assert !body.contains("too verbose") && body.contains("inventory") && body.contains("connecting")
+        assert body.contains("unreachable") && body.contains("\"attempts\":3")
+    }
+}
+
+priv layer FailingApp: http.App needs { Hub } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/items/{id}", 0)?
+        b.add(.Get, "/reported", 1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id() == 1 { let _ = Hub.capture_message("already handled", .Error) }
+        http.Response.text(503, "unavailable")
+    }
+}
+
+test "HTTP middleware scopes requests and avoids duplicate reports and credentials" {
+    let c = Client.new(Options { dsn: TEST_DSN })?
+    defer c.close()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(ENDPOINT, 200, "")
+        c.run() {
+            provide { Filter.None, Hub.Live(c), FailingApp, HttpApp(HttpApp.Options {}) } {
+                let headers = "Host: shop.example\r\nCookie: sensitive\r\nAuthorization: Bearer sensitive\r\n"
+                assert http.call(.Get, "/items/17?token=sensitive", headers).status == 503
+                assert Hub.scope().request is .None && Hub.scope().transaction.is_empty()
+                assert http.call(.Get, "/reported").status == 503
+            }
+        }
+        assert c.sent() == 2
+        let reqs = http.ClientStubCtrl.requests()
+        let first = envelope_text(reqs[0])
+        assert first.contains("GET /items/{id}") && first.contains("shop.example/items/17")
+        assert !first.contains("sensitive")
+        let second = envelope_text(reqs[1])
+        assert second.contains("already handled") && !second.contains("/items/")
+    }
+}
+
+test "forked jobs see the global scope and can explicitly inherit a parent scope" {
+    let c = Client.new(Options { dsn: TEST_DSN })?
+    defer c.close()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Filter.None, Hub.Live(c) } {
+        Hub.set_transaction("global")
+        Hub.with_scope() {
+            Hub.set_transaction("parent")
+            let saved = Hub.scope()
+            scope {
+                let child = fork {
+                    let initial = Hub.scope().transaction
+                    let inherited = Hub.with_scope_from(saved.clone()) {
+                        let name = Hub.scope().transaction
+                        Hub.set_transaction("child")
+                        name
+                    }
+                    (initial, inherited, Hub.scope().transaction)
+                }
+                assert std.tasks.Task.join_ok(move child) == ("global", "parent", "global")
+            }
+            assert Hub.scope().transaction == "parent"
+        }
+        assert Hub.scope().transaction == "global"
+    }
+}
+
+priv fn load_item() -> u64 fails { TooBig } { fail TooBig { n: 12 } }
+
+test "report captures once, returns the original result and flushes during run" {
+    let c = Client.new(Options { dsn: TEST_DSN })?
+    defer c.close()
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(ENDPOINT, 200, "")
+        c.run() {
+            provide { Filter.None, Hub.Live(c) } {
+                let result = Hub.report(try load_item())
+                assert result is .Err(err) && err.n == 12
+                assert Hub.flush(std.time.millis(2000))
+                assert c.sent() == 1
+            }
+        }
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+priv layer IgnoreHandler: Filter {
+    fn event(move event: Event) -> Option<Event> {
+        if event.message == "already handled" { .None } else { .Some(event) }
+    }
+    fn breadcrumb(move crumb: Breadcrumb) -> Option<Breadcrumb> { .Some(crumb) }
+}
+
+test "HTTP fallback respects a filtered capture even when no ID was assigned" {
+    let c = Client.new(Options { dsn: TEST_DSN, send_client_reports: false })?
+    defer c.close()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        c.run() {
+            provide { IgnoreHandler, Hub.Live(c), FailingApp, HttpApp(HttpApp.Options {}) } {
+                assert http.call(.Get, "/reported").status == 503
+                assert Hub.last_event_id() is .None
+            }
+        }
+        assert c.discarded().before_send == 1 && http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "HTTP opt-in sends query and forwarding IP but keeps credentials out and handles OPTIONS star" {
+    let c = Client.new(Options { dsn: TEST_DSN })?
+    defer c.close()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(ENDPOINT, 200, "")
+        c.run() {
+            provide { Filter.None, Hub.Live(c), FailingApp, HttpApp(HttpApp.Options { send_default_pii: true }) } {
+                let headers = "Host: shop.example\r\nCookie: sensitive\r\nX-Real-Ip: 192.0.2.1\r\n"
+                assert http.call(.Get, "/items/1?q=yes", headers).status == 503
+                assert http.call(.Options, "*", headers).status == 503
+            }
+        }
+        let reqs = http.ClientStubCtrl.requests()
+        let first = envelope_text(reqs[0])
+        assert first.contains("q=yes") && first.contains("192.0.2.1") && !first.contains("sensitive")
+        let second = envelope_text(reqs[1])
+        assert second.contains("\"url\":\"*\"") && !second.contains("shop.example*")
+    }
+}
+
+test "concurrent nested scopes keep tags isolated and clean up after capture" {
+    let c = Client.new(Options { dsn: TEST_DSN })?
+    defer c.close()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(ENDPOINT, 200, "")
+        c.run() {
+            provide { Filter.None, Hub.Live(c) } {
+                std.tasks.parallel_for(32, { i =>
+                    Hub.with_scope() {
+                        Hub.set_tag("job", "$i")
+                        Hub.with_scope() { let _ = Hub.capture_message("$i") }
+                    }
+                })
+                assert Hub.scope().tags.is_empty()
+            }
+        }
+        assert c.sent() == 32
+        for req in http.ClientStubCtrl.requests() {
+            let lines = envelope_text(req).split("\n")
+            let bytes = std.bytes.of_str(lines[2])
+            let e = std.json.Cursor.new(bytes.view_of())
+            assert e.field("tags")?.field("job")?.as_str()? == e.field("logentry")?.field("formatted")?.as_str()?
+        }
+    }
+}
+
+test "log sink can record errors as breadcrumbs without capturing events" {
+    let c = Client.new(Options { dsn: TEST_DSN })?
+    defer c.close()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } {
+        provide { Filter.None, Hub.Live(c), LogSink(LogSink.Options { capture_events: false }) } {
+            std.Log.error("crumb", [])
+            assert !Hub.capture_attempted() && Hub.scope().breadcrumbs.len() == 1
+        }
+    }
+}
+
+priv layer ForkedHandler: http.App needs { Hub, std.tasks.Tasks } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/child", 0)?
+        b.add(.Get, "/other", 1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id() == 0 {
+            let request = Hub.scope()
+            scope {
+                let child = fork {
+                    Hub.with_scope_from(request.clone()) {
+                        let _ = Hub.capture_message("already handled", .Error)
+                    }
+                }
+                std.tasks.Task.join_ok(move child)
+            }
+        }
+        http.Response.text(500, "failed")
+    }
+}
+
+test "a forked capture suppresses the fallback for its own request only" {
+    let c = Client.new(Options { dsn: TEST_DSN })?
+    defer c.close()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(ENDPOINT, 200, "")
+        c.run() {
+            provide { Filter.None, Hub.Live(c), ForkedHandler, HttpApp(HttpApp.Options {}) } {
+                assert http.call(.Get, "/child").status == 500
+                assert http.call(.Get, "/other").status == 500
+            }
+        }
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        assert envelope_text(reqs[0]).contains("already handled")
+        assert envelope_text(reqs[1]).contains("GET /other answered 500")
+    }
+}

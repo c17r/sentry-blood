@@ -1,0 +1,61 @@
+/// `http` server integration.
+namespace sentry
+
+/// What [[HttpApp]] records.
+@derive(Copy, Eq, Show)
+pub struct HttpApp.Options {
+    /// Reports responses with status 500 to 599, unless the handler attempted capture.
+    pub capture_5xx: bool = true,
+    /// Records the query string and forwarding IP headers. Off by default.
+    pub send_default_pii: bool = false,
+}
+
+priv const SAFE_HEADERS: [str; 6] = ["Host", "User-Agent", "Accept", "Content-Type", "Content-Length", "X-Request-Id"]
+priv const PII_HEADERS: [str; 2] = ["X-Forwarded-For", "X-Real-Ip"]
+
+priv fn copy_headers(req: http.Request, names: [str], mut out: Vec<Tag>) {
+    for name in names {
+        if req.header(name) is .Some(value) { out.push(Tag { key: name.clone(), value }) }
+    }
+}
+
+/// Describes `req` for an event.
+priv fn describe_request(req: http.Request, options: HttpApp.Options) -> Request {
+    let headers: Vec<Tag> = []
+    copy_headers(req, SAFE_HEADERS, mut headers)
+    if options.send_default_pii { copy_headers(req, PII_HEADERS, mut headers) }
+    let path: str = std.text.from_utf8_lossy(req.path())
+    // The server can't see whether a proxy in front of it speaks HTTPS.
+    let url: str = if path.starts_with("/") && req.header("Host") is .Some(host) { "http://$host$path" } else { path }
+    Request {
+        method: http.method_name(req.method()),
+        url,
+        query_string: if options.send_default_pii { std.text.from_utf8_lossy(req.query()) } else { "" },
+        headers,
+    }
+}
+
+/// Middleware that gives every request its own scope, holding the request and its route.
+///
+/// Provide it with the application: `provide { MyApp, sentry.HttpApp(sentry.HttpApp.Options {}) }`. A handler's own
+/// `Hub` calls and captures in jobs given a copy of the request scope suppress the fallback.
+pub layer HttpApp(options: HttpApp.Options): http.App needs { http.App, Hub } {
+    fn handle(mut req: http.Request) -> http.Response {
+        if !Hub.is_enabled() { return http.App.handle(mut req) }
+        let scope = Hub.scope()
+        let described = describe_request(req, options)
+        let route: str = if req.route_pattern() is .Some(p) { p.to_owned() } else { "unmatched" }
+        let name: str = "${described.method} $route"
+        scope.transaction = name.clone()
+        scope.request = .Some(described)
+        scope.request_origin = .Some(RequestOrigin { job: std.tasks.job_id(), id: std.sync.next_unique_id() })
+        let token = Hub.push_scope(move scope)
+        defer Hub.pop_scope(move token)
+        let resp = http.App.handle(mut req)
+        if options.capture_5xx && resp.status >= 500 && resp.status < 600 && !Hub.capture_attempted() {
+            let _ = Hub.capture_message("$name answered ${resp.status}", .Error)
+        }
+        resp
+    }
+    ..
+}

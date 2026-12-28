@@ -1,0 +1,161 @@
+/// JSON values for tags, extra data and contexts, and the writers every payload shares.
+namespace sentry
+
+/// A JSON value attached to an event.
+@derive(Eq, Show)
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+    Str(str),
+    List(Vec<Value>),
+    Object(Vec<Entry>),
+}
+
+/// One named value.
+@derive(Eq, Show)
+pub struct Entry { pub key: str, pub value: Value }
+
+/// One tag. Tags are indexed by Sentry, so they can be searched.
+@derive(Eq, Show)
+pub struct Tag { pub key: str, pub value: str }
+
+/// Sets `key` in `entries`, replacing an earlier value.
+priv fn put_entry(mut entries: Vec<Entry>, key: str, move value: Value) {
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            entries[i].value = value
+            return
+        }
+    }
+    entries.push(Entry { key: key.clone(), value })
+}
+
+/// Sets `key` in `tags`, replacing an earlier value.
+priv fn put_tag(mut tags: Vec<Tag>, key: str, value: str) {
+    for i in 0..tags.len() {
+        if tags[i].key == key {
+            tags[i].value = value.clone()
+            return
+        }
+    }
+    tags.push(Tag { key: key.clone(), value: value.clone() })
+}
+
+/// Copies a borrowed log field.
+priv fn entry_of_field(f: std.log.Field) -> Entry {
+    let value: Value = match f {
+        .Str(_, v) => .Str(v.to_owned()),
+        .Int(_, v) => .Int(v),
+        .Uint(_, v) => .Uint(v),
+        .Float(_, v) => .Float(v),
+        .Bool(_, v) => .Bool(v),
+    }
+    Entry { key: f.key().to_owned(), value }
+}
+
+/// Writes objects and arrays, placing the commas.
+priv struct Json {
+    priv out: std.bytes.Bytes,
+    priv need_comma: bool,
+}
+
+priv fn json_new() -> Json { Json { out: std.bytes.Bytes.new(), need_comma: false } }
+
+priv fn json_comma(mut j: Json) {
+    if j.need_comma { j.out.push_byte(',') }
+    j.need_comma = true
+}
+
+priv fn json_open(mut j: Json, c: u8) {
+    json_comma(mut j)
+    j.out.push_byte(c)
+    j.need_comma = false
+}
+
+priv fn json_close(mut j: Json, c: u8) {
+    j.out.push_byte(c)
+    j.need_comma = true
+}
+
+priv fn json_key(mut j: Json, key: str) {
+    json_comma(mut j)
+    std.json.push_str_with(mut j.out, key, std.json.PutStrOptions {})
+    j.out.push_byte(':')
+    j.need_comma = false
+}
+
+priv fn json_str(mut j: Json, s: str) {
+    json_comma(mut j)
+    std.json.push_str_with(mut j.out, s, std.json.PutStrOptions {})
+}
+
+priv fn json_raw(mut j: Json, s: str) {
+    json_comma(mut j)
+    j.out.push_str(s)
+}
+
+/// Writes `key: value` unless `value` is empty.
+priv fn json_field(mut j: Json, key: str, value: str) {
+    if value.is_empty() { return }
+    json_key(mut j, key)
+    json_str(mut j, value)
+}
+
+priv fn json_value(mut j: Json, v: Value) {
+    match v {
+        .Null => json_raw(mut j, "null"),
+        .Bool(b) => json_raw(mut j, if b { "true" } else { "false" }),
+        .Int(n) => json_raw(mut j, "$n"),
+        .Uint(n) => json_raw(mut j, "$n"),
+        // JSON has no NaN or infinity.
+        .Float(x) => if x.is_nan() || x - x != 0.0 {
+            json_str(mut j, "$x")
+        } else {
+            let s: str = ""
+            std.text.push_f64_shortest(mut s, x)
+            json_raw(mut j, s)
+        },
+        .Str(s) => json_str(mut j, s),
+        .List(items) => {
+            json_open(mut j, '[')
+            for item in items { json_value(mut j, item) }
+            json_close(mut j, ']')
+        },
+        .Object(entries) => json_entries(mut j, entries),
+    }
+}
+
+/// Directly constructed vectors can repeat a key. Emit its last value once.
+priv fn json_members(mut j: Json, entries: Vec<Entry>, has_trace: bool) {
+    let unique: Map<str, u64> = Map.new()
+    for i in 0..entries.len() {
+        if has_trace && entries[i].key == "trace" { continue }
+        unique.insert(entries[i].key.clone(), i)
+    }
+    for i in unique.values_view() {
+        json_key(mut j, entries[i].key)
+        json_value(mut j, entries[i].value)
+    }
+}
+
+priv fn json_entries(mut j: Json, entries: Vec<Entry>) {
+    json_open(mut j, '{')
+    json_members(mut j, entries, false)
+    json_close(mut j, '}')
+}
+
+priv fn json_tags(mut j: Json, key: str, tags: Vec<Tag>) {
+    if tags.is_empty() { return }
+    json_key(mut j, key)
+    json_open(mut j, '{')
+    let unique: Map<str, u64> = Map.new()
+    for i in 0..tags.len() { unique.insert(tags[i].key.clone(), i) }
+    for i in unique.values_view() {
+        json_key(mut j, tags[i].key)
+        json_str(mut j, tags[i].value)
+    }
+    json_close(mut j, '}')
+}

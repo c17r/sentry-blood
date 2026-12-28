@@ -1,0 +1,431 @@
+/// The client: a bounded queue of events and the worker that sends them.
+namespace sentry
+
+priv const GZIP_MIN_BYTES: u64 = 1024
+priv const FLUSH_POLL_MS: i64 = 5
+
+/// Events lost before Sentry accepted them, by reason. Includes rejections already counted by Sentry.
+@derive(Copy, Eq, Show)
+pub struct Discarded {
+    /// The queue was full or closed.
+    pub queue_overflow: u64 = 0,
+    /// Sentry asked the SDK to hold back.
+    pub ratelimit_backoff: u64 = 0,
+    /// Sentry rejected the event with HTTP 429. Already counted upstream.
+    pub rejected: u64 = 0,
+    /// Other unsuccessful HTTP responses.
+    pub send_error: u64 = 0,
+    /// The request failed, or shutdown ran out of time.
+    pub network_error: u64 = 0,
+    /// Left out by `sample_rate`.
+    pub sample_rate: u64 = 0,
+    /// Dropped by a [[Filter]].
+    pub before_send: u64 = 0,
+}
+
+/// The number of events lost for any reason.
+pub fn Discarded.total(d: Discarded) -> u64 {
+    d.queue_overflow + d.ratelimit_backoff + d.rejected + d.send_error + d.network_error + d.sample_rate + d.before_send
+}
+
+/// Upstream already accounts for HTTP 429 responses. Report only local drops and send failures.
+priv fn Discarded.unreported(d: Discarded, o: Discarded) -> Discarded {
+    Discarded {
+        queue_overflow: d.queue_overflow - o.queue_overflow,
+        ratelimit_backoff: d.ratelimit_backoff - o.ratelimit_backoff,
+        send_error: d.send_error - o.send_error,
+        network_error: d.network_error - o.network_error,
+        sample_rate: d.sample_rate - o.sample_rate,
+        before_send: d.before_send - o.before_send,
+    }
+}
+
+priv struct ClientState {
+    /// Events accepted but not yet sent or dropped.
+    priv pending: u64 = 0,
+    /// An inline fork cannot wait for its caller to produce events.
+    priv inline_delivery: bool = false,
+    priv draining: bool = false,
+    priv sent: u64 = 0,
+    priv discarded: Discarded = Discarded {},
+    /// The part of `discarded` Sentry already knows about.
+    priv reported: Discarded = Discarded {},
+    priv limit: RateLimit = RateLimit {},
+    priv last_error: Option<str> = .None,
+    priv deadline_ns: Option<u64> = .None,
+}
+
+/// Owns the event queue. Create one per program, share it with `Hub.Live`, and end it with
+/// [[Client.close]].
+pub struct Client {
+    priv options: Options,
+    priv dsn: Option<Dsn>,
+    priv ch: std.sync.Channel<Event>,
+    priv state: std.sync.Shared<std.sync.Mutex<ClientState>>,
+}
+
+/// Checks `options` and creates a client. Nothing is sent until [[Client.run]].
+pub fn Client.new(move options: Options) -> Client fails { Error } {
+    let dsn = options_check(options)?
+    // Keep only the parsed form so the client never retains a legacy secret key.
+    options.dsn = ""
+    let capacity: u64 = options.max_queue
+    Client {
+        options,
+        dsn,
+        ch: std.sync.Channel.new<Event>(capacity),
+        state: std.sync.Shared.new_mutex<ClientState>(ClientState {}),
+    }
+}
+
+/// Releases the client. Events still queued are dropped, so call it after [[Client.run]].
+pub fn Client.close(move c: Client) {
+    let Client { ch, state, .. } = move c
+    if !ch.is_closed() { ch.close() }
+    let _ = std.sync.Channel.into_vec<Event>(move ch)
+    std.sync.Shared.release_mutex<ClientState>(move state)
+}
+
+/// Whether a DSN is set and the queue still accepts events.
+pub fn Client.is_enabled(c: Client) -> bool { c.dsn is .Some && !c.ch.is_closed() }
+
+/// Events Sentry accepted.
+pub fn Client.sent(c: Client) -> u64 { std.sync.Shared.with_mutex(c.state, { st => st.sent }) }
+
+/// Events lost so far.
+pub fn Client.discarded(c: Client) -> Discarded { std.sync.Shared.with_mutex(c.state, { st => st.discarded }) }
+
+/// The last event delivery failure, excluding report-only envelopes. Never holds the DSN.
+pub fn Client.last_error(c: Client) -> Option<str> {
+    std.sync.Shared.with_mutex(c.state, { st => st.last_error.clone() })
+}
+
+/// An `http.ClientFetch` policy for this client's DSN: cleartext only if the DSN is `http://`,
+/// and private addresses only if you ask, for a self-hosted Sentry on your own network. It
+/// applies to every request made through that layer, so give it to the SDK alone.
+pub fn Client.fetch_config(c: Client, allow_private_ips: bool = false) -> http.ClientFetchConfig {
+    let cleartext: bool = if c.dsn is .Some(d) { d.is_cleartext() } else { false }
+    http.ClientFetchConfig { allow_http: cleartext, allow_private_ips }
+}
+
+priv fn client_enqueue(c: Client, move event: Event) -> bool needs { http.Client, std.sys.Clock } {
+    let fallback = std.sync.Shared.with_mutex(c.state, { mut st =>
+        st.pending += 1
+        st.inline_delivery
+    })
+    if c.ch.try_send(move event) is .Err {
+        std.sync.Shared.with_mutex(c.state, { mut st =>
+            st.pending -= 1
+            st.discarded.queue_overflow += 1
+        })
+        return false
+    }
+    if fallback { drain_inline(c) }
+    true
+}
+
+/// When fork ran inline, the first producer drains the queue. Release ownership atomically
+/// with the empty check so another producer cannot leave an event stranded.
+priv fn drain_inline(c: Client) needs { http.Client, std.sys.Clock } {
+    let .Some(dsn) = c.dsn else { return }
+    let claimed = std.sync.Shared.with_mutex(c.state, { mut st =>
+        let available = !st.draining
+        st.draining = true
+        available
+    })
+    if !claimed { return }
+    provide { std.Log.Null } {
+        loop {
+            let next = std.sync.Shared.with_mutex(c.state, { mut st =>
+                let item = c.ch.try_recv().ok()
+                if item is .None { st.draining = false }
+                item
+            })
+            if next is .None { break }
+            deliver(c, dsn, next)
+        }
+    }
+}
+
+/// Waits until every captured event was sent or dropped. Also bound the number of sleeps
+/// so a frozen test clock cannot turn a timed flush into an infinite loop.
+pub fn Client.flush(c: Client, timeout: std.time.Duration) -> bool needs { std.sys.Clock } {
+    let remaining = std.num.max(timeout.ns, 0).to_u64()
+    let deadline = std.sys.Clock.now().saturating_add(remaining)
+    loop {
+        if std.sync.Shared.with_mutex(c.state, { st => st.pending }) == 0 { break true }
+        remaining = std.num.min(remaining, deadline.saturating_sub(std.sys.Clock.now()))
+        if remaining == 0 { break false }
+        let wait = std.num.min(remaining, std.time.millis(FLUSH_POLL_MS).ns.to_u64())
+        std.sys.Clock.sleep(std.time.Duration { ns: wait.to_i64() })
+        remaining -= wait
+    }
+}
+
+/// The client report item for `d`, header line included.
+priv fn report_item(d: Discarded, now: std.time.Timestamp) -> std.bytes.Bytes {
+    let j = json_new()
+    json_open(mut j, '{')
+    if now.ns >= 0 {
+        json_key(mut j, "timestamp")
+        json_raw(mut j, "${now.ns / 1_000_000_000}")
+    }
+    json_key(mut j, "discarded_events")
+    json_open(mut j, '[')
+    let rows: [(str, u64); 6] = [
+        ("queue_overflow", d.queue_overflow),
+        ("ratelimit_backoff", d.ratelimit_backoff),
+        ("send_error", d.send_error),
+        ("network_error", d.network_error),
+        ("sample_rate", d.sample_rate),
+        ("before_send", d.before_send),
+    ]
+    for row in rows {
+        if row.1 == 0 { continue }
+        json_open(mut j, '{')
+        json_field(mut j, "reason", row.0)
+        json_field(mut j, "category", "error")
+        json_key(mut j, "quantity")
+        json_raw(mut j, "${row.1}")
+        json_close(mut j, '}')
+    }
+    json_close(mut j, ']')
+    json_close(mut j, '}')
+    let Json { out: body, .. } = move j
+    envelope_item("client_report", body.view_of())
+}
+
+priv fn envelope_item(kind: str, payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 96)
+    out.push_str("{\"type\":\"$kind\",\"content_type\":\"application/json\",\"length\":${payload.len()}}\n")
+    out.push_bytes(payload)
+    out.push_byte('\n')
+    out
+}
+
+/// Builds one envelope: an event, a client report, or both.
+priv fn build_envelope(dsn: Dsn, event: Option<Event>, report: Discarded, now: std.time.Timestamp) -> Vec<u8> {
+    let head = json_new()
+    json_open(mut head, '{')
+    if event is .Some(e) && e.id is .Some(id) { json_field(mut head, "event_id", id.to_hex()) }
+    json_field(mut head, "dsn", dsn.to_str())
+    json_field(mut head, "sent_at", std.time.format_rfc3339(now))
+    json_close(mut head, '}')
+    let Json { out, .. } = move head
+    out.push_byte('\n')
+    if event is .Some(e) {
+        let payload = e.to_json()
+        out.push_bytes(envelope_item("event", payload.view_of()).view_of())
+    }
+    if report.total() > 0 { out.push_bytes(report_item(report, now).view_of()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_request(
+    dsn: Dsn,
+    move body: Vec<u8>,
+    timeout_ms: u64,
+) -> http.ClientRequest fails { http.InvalidHeader } {
+    let gzip: bool = body.len() >= GZIP_MIN_BYTES
+    let data: Vec<u8> = if gzip { std.compress.gzip.compress(body) } else { body }
+    let req = http.ClientRequest.post(dsn.envelope_url())
+    req.headers.set("Content-Type", "application/x-sentry-envelope")?
+    req.headers.set("User-Agent", "$SDK_NAME/$SDK_VERSION")?
+    req.headers.set("X-Sentry-Auth", dsn.auth_header())?
+    if gzip { req.headers.set("Content-Encoding", "gzip")? }
+    req.body = .Bytes { data }
+    req.timeout = http.ClientTimeout {
+        connect_ms: timeout_ms,
+        headers_ms: timeout_ms,
+        total_ms: timeout_ms,
+        idle_ms: timeout_ms,
+    }
+    req.max_response_bytes = 64 * 1024
+    req
+}
+
+/// How long the next request may take, or `.None` once the shutdown deadline has passed.
+priv fn request_budget_ms(c: Client, now_ns: u64) -> Option<u64> {
+    let full: u64 = std.num.max(c.options.http_timeout.ns / 1_000_000, 1).to_u64()
+    match std.sync.Shared.with_mutex(c.state, { st => st.deadline_ns }) {
+        .None => .Some(full),
+        .Some(deadline) => if now_ns >= deadline {
+            .None
+        } else {
+            .Some(std.num.min(full, (deadline - now_ns) / 1_000_000 + 1))
+        },
+    }
+}
+
+/// Transport-provided detail, host and target fields can contain credentials or request data.
+priv fn request_failure(kind: http.RequestError) -> str {
+    match kind {
+        .InvalidUrl { .. } => "invalid endpoint URL",
+        .InvalidHeader { .. } => "invalid request header",
+        .Insecure => "cleartext HTTP refused",
+        .PrivateAddress { .. } => "private address refused",
+        .Downgrade { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } => "redirect refused",
+        .Connect { .. } => "connection failed",
+        .Dns { .. } => "DNS lookup failed",
+        .Tls { kind: reason, .. } => "TLS failed: $reason",
+        .Timeout { phase } => "request timed out: $phase",
+        .Cancelled => "request cancelled",
+        .Transport { .. } => "transport failed",
+        .BodyRead { .. } => "response body read failed",
+    }
+}
+
+/// The status and headers determine delivery even when the response body is unreadable.
+priv fn post_envelope(
+    dsn: Dsn,
+    move body: Vec<u8>,
+    budget_ms: u64,
+) -> Result<(u16, http.ClientHeaders), str> needs { http.Client } {
+    try {
+        let req = build_request(dsn, move body, budget_ms)?
+        let opened = http.Client.open(req)?
+        let (code, headers, handle) = http.OpenedResponse.into_parts(move opened)
+        handle.close_quiet()
+        .Ok((code, headers))
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .Err("invalid request header"),
+        http.ClientError.Request { kind, .. } => .Err(request_failure(kind)),
+        // ClientFetch can lose the entire head when it cannot buffer the response.
+        http.ClientError.Response { status: 0, .. } => .Err("missing HTTP response status"),
+        http.ClientError.Response { status, headers, .. } => .Ok((status, headers)),
+    }
+}
+
+/// Sends `event` with any unreported losses, and accounts for the outcome. No retries: a later
+/// event is worth more than an old one while Sentry is unreachable.
+priv fn deliver(c: Client, dsn: Dsn, event: Option<Event>) needs { http.Client, std.sys.Clock } {
+    let count: u64 = if event is .Some { 1 } else { 0 }
+    let now: u64 = std.sys.Clock.now()
+    let limited = std.sync.Shared.with_mutex(c.state, { st =>
+        if count == 0 { st.limit.blocks_reports(now) } else { st.limit.is_active(now) }
+    })
+    if limited {
+        std.sync.Shared.with_mutex(c.state, { mut st =>
+            st.pending -= count
+            st.discarded.ratelimit_backoff += count
+        })
+        return
+    }
+    let .Some(budget_ms) = request_budget_ms(c, now) else {
+        std.sync.Shared.with_mutex(c.state, { mut st =>
+            st.pending -= count
+            st.discarded.network_error += count
+            if count > 0 { st.last_error = .Some("shutdown timeout ran out") }
+        })
+        return
+    }
+    let (lost, reported) = std.sync.Shared.with_mutex(c.state, { st => (st.discarded, st.reported) })
+    let report = if c.options.send_client_reports { lost.unreported(reported) } else { Discarded {} }
+    let body = build_envelope(dsn, event, report, std.sys.Clock.wall())
+    let response = post_envelope(dsn, move body, budget_ms)
+    let after = std.sys.Clock.now()
+    match move response {
+        .Err(why) => std.sync.Shared.with_mutex(c.state, { mut st =>
+            st.pending -= count
+            st.discarded.network_error += count
+            if count > 0 { st.last_error = .Some(why.clone()) }
+        }),
+        .Ok((code, headers)) => {
+            let limits = std.text.join(headers.get_all("X-Sentry-Rate-Limits"), ",")
+            let retry_after: Option<u64> = if code == 429 && headers.get("Retry-After") is .Some(raw) {
+                retry_delay(raw, std.sys.Clock.wall())
+            } else { .None }
+            std.sync.Shared.with_mutex(c.state, { mut st =>
+                st.pending -= count
+                st.limit.observe(after, code, .Some(limits), retry_after)
+                if code >= 200 && code < 300 {
+                    st.sent += count
+                    if c.options.send_client_reports { st.reported = lost }
+                } else {
+                    if code == 429 { st.discarded.rejected += count } else { st.discarded.send_error += count }
+                    if count > 0 { st.last_error = .Some("Sentry answered $code") }
+                }
+            })
+        },
+    }
+}
+
+/// Sends events until the queue is closed and empty. `owner` is the thread running the program's
+/// own work: with no thread to spare, `fork` runs the worker there, and it must not block.
+priv fn work(c: Client, owner: u64) needs { http.Client, std.sys.Clock } {
+    let .Some(dsn) = c.dsn else { return }
+    if std.perf.thread_id() == owner && !c.ch.is_closed() {
+        std.sync.Shared.with_mutex(c.state, { mut st => st.inline_delivery = true })
+        drain_inline(c)
+        return
+    }
+    provide { std.Log.Null } {
+        loop {
+            let next: Option<Event> = (try c.ch.recv()).ok()
+            if next is .None { break }
+            deliver(c, dsn, next)
+        }
+    }
+}
+
+/// Sends what the worker left behind, then a last client report.
+priv fn finish(c: Client) needs { http.Client, std.sys.Clock } {
+    let .Some(dsn) = c.dsn else { return }
+    provide { std.Log.Null } {
+        while (c.ch.try_recv()).ok() is .Some(event) { deliver(c, dsn, .Some(event)) }
+        if !c.options.send_client_reports { return }
+        let unreported: bool = std.sync.Shared.with_mutex(c.state, { st =>
+            st.discarded.unreported(st.reported).total() > 0
+        })
+        if unreported { deliver(c, dsn, .None) }
+    }
+}
+
+priv fn begin_shutdown(c: Client) needs { std.sys.Clock } {
+    let allowed: u64 = std.num.max(c.options.shutdown_timeout.ns, 0).to_u64()
+    let deadline: u64 = std.sys.Clock.now().saturating_add(allowed)
+    std.sync.Shared.with_mutex(c.state, { mut st => st.deadline_ns = .Some(deadline) })
+    if !c.ch.is_closed() { c.ch.close() }
+}
+
+/// Runs `body` while a background worker sends events. On the way out, by return or by failure,
+/// it sends what is queued for up to `shutdown_timeout`, plus the request already in flight.
+///
+/// Layers are lexical, so install the hub inside `body`, and `http.Client` outside it:
+///
+/// ```blood
+/// client.run() {
+///     provide { sentry.Filter.None, sentry.Hub.Live(client) } { serve() }
+/// }
+/// ```
+///
+/// A client runs once: afterwards its queue is closed. When the scheduler runs the worker
+/// inline, capture drains the queue synchronously instead of waiting for shutdown.
+@inline
+pub fn Client.run<R: ?Discard>(
+    c: Client,
+    body: () -> R from { body } fails E,
+) -> R needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails E {
+    let owner: u64 = std.perf.thread_id()
+    // The VM runs cooperative fibers. A producer need not yield before calling flush.
+    let cooperative = std.perf.steps() != 0
+    if cooperative {
+        std.sync.Shared.with_mutex(c.state, { mut st => st.inline_delivery = true })
+    }
+    scope {
+        let worker = fork {
+            // A scope opened in defer is shielded from the caller's cancellation. Keep
+            // receiving cleanup events until begin_shutdown closes the queue, including
+            // when a transport checks its own task cancellation token.
+            defer {
+                if !cooperative { scope { work(c, owner) } }
+            }
+        }
+        defer {
+            begin_shutdown(c)
+            let _ = std.tasks.Task.join(move worker)
+            finish(c)
+        }
+        body()?
+    }
+}
