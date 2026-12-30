@@ -1,12 +1,12 @@
 # sentry-blood
 
-An unofficial Sentry error reporting SDK for [Blood](https://github.com/anomalyco/blood) 0.0.27. Capture handled errors and messages, attach request and user context, and send [Sentry envelopes](https://develop.sentry.dev/sdk/foundations/envelopes/) on a background worker.
+An unofficial Sentry error reporting SDK for [Blood](https://github.com/anomalyco/blood) 0.0.28. Capture handled errors and messages, attach request and user context, and send [Sentry envelopes](https://develop.sentry.dev/sdk/foundations/envelopes/) on a background worker.
 
-**Experimental.** [Blood's HTTP package](https://github.com/anomalyco/blood/blob/v0.0.27/pkg/http/package.blood) warns that its TLS implementation is unaudited and advises against production use. This SDK uses that implementation for live HTTPS requests.
+**Experimental.** [Blood's HTTP package](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/http/package.blood) warns that its TLS implementation is unaudited and advises against production use. This SDK uses that implementation for live HTTPS requests.
 
 ## Try it
 
-From the repository root, with Blood 0.0.27 installed, run
+From the repository root, with Blood 0.0.28 installed, run
 
 ```sh
 blood pkg fetch --frozen
@@ -25,7 +25,7 @@ For local development, add the SDK directory as a member of your Blood workspace
 ```blood
 Workspace {
     members: ["app", "sdk"]
-    toolchain: "0.0.27"
+    toolchain: "0.0.28"
     grants: [
         Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
         Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }

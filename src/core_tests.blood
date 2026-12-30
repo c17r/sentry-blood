@@ -6,7 +6,7 @@ priv fn dsn_error(text: str) -> Option<Dsn.Error> { (try Dsn.parse(text)).err() 
 test "a DSN yields its endpoint and credentials" {
     let d = Dsn.parse("https://abc123@o1.ingest.sentry.io/42")?
     assert d.envelope_url() == "https://o1.ingest.sentry.io/api/42/envelope/"
-    assert d.auth_header() == "Sentry sentry_version=7, sentry_client=sentry.blood/0.2.0, sentry_key=abc123"
+    assert d.auth_header() == "Sentry sentry_version=7, sentry_client=sentry.blood/0.2.1, sentry_key=abc123"
     assert d.to_str() == "https://abc123@o1.ingest.sentry.io/42"
     assert !d.is_cleartext()
 }
