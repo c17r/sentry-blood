@@ -4,7 +4,7 @@
 /// passed on to `http`, whose client carries events to Sentry.
 Package {
     name: "sentry"
-    version: "0.1.1"
+    version: "0.2.0"
     src: "src"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [

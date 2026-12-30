@@ -1,12 +1,12 @@
 # sentry-blood
 
-An unofficial Sentry error reporting SDK for [Blood](https://github.com/anomalyco/blood) 0.0.26. Capture handled errors and messages, attach request and user context, and send [Sentry envelopes](https://develop.sentry.dev/sdk/foundations/envelopes/) on a background worker.
+An unofficial Sentry error reporting SDK for [Blood](https://github.com/anomalyco/blood) 0.0.27. Capture handled errors and messages, attach request and user context, and send [Sentry envelopes](https://develop.sentry.dev/sdk/foundations/envelopes/) on a background worker.
 
-**Experimental.** [Blood's HTTP package](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/http/package.blood) warns that its TLS implementation is unaudited and advises against production use. This SDK uses that implementation for live HTTPS requests.
+**Experimental.** [Blood's HTTP package](https://github.com/anomalyco/blood/blob/v0.0.27/pkg/http/package.blood) warns that its TLS implementation is unaudited and advises against production use. This SDK uses that implementation for live HTTPS requests.
 
 ## Try it
 
-From the repository root, with Blood 0.0.26 installed, run
+From the repository root, with Blood 0.0.27 installed, run
 
 ```sh
 blood pkg fetch --frozen
@@ -25,11 +25,10 @@ For local development, add the SDK directory as a member of your Blood workspace
 ```blood
 Workspace {
     members: ["app", "sdk"]
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
 ```
@@ -39,9 +38,10 @@ Add these entries to the application's `deps` in [package.blood](examples/basic/
 ```blood
 Dep { name: "sentry", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
 Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "tls", source: .Blood, caps: [.Fs] }
 ```
 
-Create a client once at startup. Install the hub inside `client.run` so application code can report through `sentry.Hub`. The HTTP client belongs outside that block so the worker can use it.
+Create a client once at startup. Install the hub inside `client.run` so application code can report through `sentry.Hub`. The TLS and HTTP layers belong outside that block so the worker can use them. Provide `tls.Unaudited`, Blood's own TLS implementation, once in `main`: its connections only work inside the `provide` block that opened them.
 
 ```blood
 namespace basic
@@ -52,7 +52,7 @@ fn work() needs { sentry.Hub } {
 }
 
 pub fn main() -> u8 {
-    provide { http.Client.Host } {
+    provide { tls.Unaudited, http.Client.Host } {
         let client = sentry.Client.new(sentry.Options.from_env()) ?? return 1
         defer client.close()
         client.run() {
@@ -105,10 +105,11 @@ sentry.Hub.with_scope() {
 
 ### Private Sentry servers
 
-`http.Client.Host` requires HTTPS and public addresses. For a private HTTPS instance, use Blood’s streaming client so the SDK can read the status and rate limits before the response body. Replace `provide { http.Client.Host }` in the startup example with the following provider list.
+`http.Client.Host` requires HTTPS and public addresses. For a private HTTPS instance, use Blood’s streaming client so the SDK can read the status and rate limits before the response body. Replace `provide { tls.Unaudited, http.Client.Host }` in the startup example with the following provider list.
 
 ```blood
 provide {
+    tls.Unaudited,
     std.sys.Host,
     std.tasks.PoolTasks,
     http.DnsLookup,
@@ -118,4 +119,4 @@ provide {
 
 Use a trusted DSN. The private address setting applies to every request through that provider, so keep unrelated requests on a separate client.
 
-If you use `http.ClientFetch(client.fetch_config(true))`, Blood buffers the response before returning the headers. A truncated response or one exceeding the SDK’s 64 KiB response limit can hide the HTTP status and rate limits. The SDK records a network error when that happens. This configuration also allows cleartext for an HTTP DSN.
+If you use `http.ClientFetch(client.fetch_config(true))`, which also needs a TLS layer, Blood buffers the response before returning the headers. A truncated response or one exceeding the SDK’s 64 KiB response limit can hide the HTTP status and rate limits. The SDK records a network error when that happens. This configuration also allows cleartext for an HTTP DSN.

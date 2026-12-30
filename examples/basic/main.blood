@@ -11,7 +11,7 @@ fn checkout() -> Option<sentry.EventId> needs { sentry.Hub } {
 }
 
 pub fn main() -> u8 {
-    provide { http.Client.Host } {
+    provide { tls.Unaudited, http.Client.Host } {
         let client = try {
             sentry.Client.new(sentry.Options.from_env())?
         } catch {
